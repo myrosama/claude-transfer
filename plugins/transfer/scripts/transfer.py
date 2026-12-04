@@ -40,7 +40,7 @@ import zipfile
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
 
-TOOL_VERSION = "2.1.2"
+TOOL_VERSION = "2.1.3"
 FORMAT = 2
 PART_LIMIT = int(os.environ.get("CLAUDE_TRANSFER_PART_LIMIT") or 45 * 1024 * 1024)  # under GitHub's 50 MB warning
 MAX_FILE = 45 * 1024 * 1024
@@ -1535,10 +1535,43 @@ USER_DIRS = ["agents", "commands", "skills", "output-styles", "hooks", "scripts"
 USER_SKIP_PREFIXES = ("skills/synced/",)  # claude.ai skills sync themselves
 
 
+_MISSING = object()
+
+
+def merge3(L: dict, R: dict, B: Optional[dict], prefer_local: bool) -> dict:
+    """Three-way merge of two JSON objects. B is the version both sides last agreed on
+    (None: never synced, so nothing either side has is dropped). Keys added on either side
+    are kept, keys deleted on one side and untouched on the other go, objects merge key by
+    key, lists merge item by item; a value changed on both sides goes to prefer_local's side."""
+    B = B if isinstance(B, dict) else {}
+    out = {}
+    for k in list(L) + [k for k in R if k not in L]:
+        l, r, b = L.get(k, _MISSING), R.get(k, _MISSING), B.get(k, _MISSING)
+        if l == r:
+            v = l
+        elif l == b:
+            v = r
+        elif r == b:
+            v = l
+        elif isinstance(l, dict) and isinstance(r, dict):
+            v = merge3(l, r, b if isinstance(b, dict) else None, prefer_local)
+        elif isinstance(l, list) and isinstance(r, list):
+            bl = b if isinstance(b, list) else []
+            v = [x for x in l if not (x in bl and x not in r)] + [x for x in r if x not in l and x not in bl]
+        elif l is _MISSING or r is _MISSING:
+            v = r if l is _MISSING else l  # deleted on one side, changed on the other: keep the change
+        else:
+            v = l if prefer_local else r
+        if v is not _MISSING:
+            out[k] = v
+    return out
+
+
 class UserConfigSync:
     """Your global Claude Code setup: CLAUDE.md, settings, agents, commands, skills, output
-    styles, hook scripts, user-level MCP servers and installed plugins. Two-way; on a computer's
-    first sync the vault's copy wins (yours is backed up), after that the newer edit wins."""
+    styles, hook scripts, user-level MCP servers and installed plugins. Two-way. JSON settings
+    merge key by key (a computer's own settings are never dropped); the global CLAUDE.md merges
+    by line on a computer's first sync; other files go to the newer edit."""
 
     def __init__(self, vd: Path, st: dict):
         self.base = vd / "user"
@@ -1550,6 +1583,7 @@ class UserConfigSync:
         self.backups = tool_home() / "backups" / dt.datetime.now().strftime("%Y%m%d-%H%M%S") / "user-config"
         self.got = self.sent = 0
         self.notes: List[str] = []
+        self.pending_bases: Dict[Path, dict] = {}
 
     def _local_files(self) -> Dict[str, Path]:
         out: Dict[str, Path] = {}
@@ -1596,14 +1630,17 @@ class UserConfigSync:
             l, v = self.cfg / rel, files / rel
             lb = l.read_bytes() if rel in local else None
             vb = self._detok(v.read_bytes(), rel.endswith(".json")) if rel in remote else None
+            rec = index.get(rel, {})
+            if rel.endswith(".json") and self._merge_json(rel, l, v, lb, vb, rec, index):
+                continue
             if lb == vb:
                 continue
-            rec = index.get(rel, {})
-            if lb is None or (vb is not None and (self.first or rec.get("mtime", 0) > l.stat().st_mtime)):
+            if lb is not None and vb is not None and self.first and rel == "CLAUDE.md":
+                self._merge_lines(rel, l, v, lb, vb, index)
+                continue
+            if lb is None or (vb is not None and rec.get("mtime", 0) > l.stat().st_mtime):
                 if lb is not None:
-                    dst = self.backups / rel
-                    dst.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(l, dst)
+                    self._backup(l, rel)
                 atomic_write_bytes(l, vb, 0o755 if rec.get("exec") else 0o644)
                 if rec.get("mtime"):
                     os.utime(l, (rec["mtime"], rec["mtime"]))
@@ -1615,11 +1652,69 @@ class UserConfigSync:
                 self.sent += 1
         if self.got or self.sent or not index_path.exists():
             save_json(index_path, index)
+        for rel in sorted(r for r in set(local) | remote if r.endswith(".json")):  # agreed versions
+            l, v = self.cfg / rel, files / rel
+            if l.is_file() and v.is_file():
+                try:
+                    lj, vj = json.loads(l.read_bytes()), json.loads(self._detok(v.read_bytes(), True))
+                except ValueError:
+                    continue
+                if isinstance(lj, dict) and lj == vj:
+                    self.pending_bases[tool_home() / "user-base" / rel] = lj
         self._mcp()
         self._plugins_record()
         if self.got:
             self.notes.append(f"global Claude setup: {self.got} file(s) received" + (f" (previous ones in {self.backups})" if self.backups.exists() else ""))
 
+    def commit_bases(self) -> None:
+        """Call only after the vault holds this run's result (pushed, or nothing to push)."""
+        for path, data in self.pending_bases.items():
+            save_json(path, data)
+
+    def _backup(self, l: Path, rel: str) -> None:
+        dst = self.backups / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(l, dst)
+
+    def _send(self, rel: str, l: Path, v: Path, data: bytes, index: dict) -> None:
+        v.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_bytes(v, self._tok(data), 0o644)
+        index[rel] = {"mtime": l.stat().st_mtime, "exec": bool(l.stat().st_mode & stat.S_IXUSR)}
+        self.sent += 1
+
+    def _merge_json(self, rel: str, l: Path, v: Path, lb: Optional[bytes], vb: Optional[bytes],
+                    rec: dict, index: dict) -> bool:
+        """Settings files on both sides: merge key by key against the last agreed version."""
+        if lb is None or vb is None:
+            return False
+        try:
+            L, R = json.loads(lb.decode("utf-8")), json.loads(vb.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            return False
+        if not isinstance(L, dict) or not isinstance(R, dict):
+            return False
+        base_path = tool_home() / "user-base" / rel
+        B = load_json(base_path, None)
+        M = merge3(L, R, B, prefer_local=B is None or l.stat().st_mtime >= rec.get("mtime", 0))
+        if M != L:
+            self._backup(l, rel)
+            atomic_write_text(l, json.dumps(M, indent=2, ensure_ascii=False) + "\n")
+            self.got += 1
+        if M != R:
+            self._send(rel, l, v, json.dumps(M, indent=2, ensure_ascii=False).encode("utf-8") + b"\n", index)
+        self.pending_bases[base_path] = M  # becomes the agreed version once the vault has it
+        return True
+
+    def _merge_lines(self, rel: str, l: Path, v: Path, lb: bytes, vb: bytes, index: dict) -> None:
+        """First sync on this computer, both have their own CLAUDE.md: keep every line of both."""
+        mine = lb.decode("utf-8", "surrogateescape").rstrip("\n").split("\n")
+        seen = {x.strip() for x in mine if x.strip()}
+        extra = [x for x in vb.decode("utf-8", "surrogateescape").split("\n") if x.strip() and x.strip() not in seen]
+        if extra:
+            self._backup(l, rel)
+            atomic_write_text(l, "\n".join(mine + [""] + extra) + "\n")
+            self.got += 1
+        self._send(rel, l, v, l.read_bytes(), index)
     def _mcp(self) -> None:
         """User-level MCP servers (top of ~/.claude.json), merged by name, keys included."""
         gc = global_config_file()
@@ -2208,6 +2303,7 @@ def cmd_sync(args) -> int:
                 continue
             ps.record_state(st)
             if us:
+                us.commit_bases()
                 st["user_synced"] = True
             save_state(st)
             install_self()

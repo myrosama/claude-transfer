@@ -83,6 +83,7 @@ To set up just one project, add `--only <part of its name>`. Your vault's README
 - **New chats** started on any computer show up everywhere.
 - **Files, first restore on a computer:** the folder is made identical to the vault's copy. Whatever was there before is kept in `~/.claude-transfer/backups/`, and for git projects also in a `git stash` and a `claude-transfer-backup-*` branch. Use `--keep-local` to skip this.
 - **Files, after the first restore:** incoming files are applied only when that loses nothing: the folder is unchanged since this computer last synced, or it's a clean git checkout that's behind. If both sides changed, this computer's files are kept and the other version is saved in the vault under `conflicts/`.
+- **Global settings** (`settings.json` and other JSON settings) merge key by key, so a computer's own settings, plugins and hooks are never dropped. A setting changed on two computers goes to the newer edit. On a computer's first sync, the global `CLAUDE.md` keeps the lines of both.
 - **Anything replaced** is copied to `~/.claude-transfer/backups/` first.
 
 ## How it stays faithful
@@ -125,7 +126,8 @@ Setup options:
 
 ## Limits
 
-- Built and tested on macOS. Linux should work, but it's untested. Native Windows isn't supported yet; use WSL.
+- Tested on macOS and Linux: the test suite passes on both, and a real chat was restored from a Mac onto a Linux laptop. Native Windows isn't supported yet; use WSL.
+- Your global setup is shared as-is. A hook or status line script that only works on one operating system will be there on the other too.
 - Claude Code's internal file format can change between versions. Newer Claude Code reads older chats.
 - GitHub limits a single push to 2 GB, and huge 1:1 projects make the vault grow. Each sync stores only changed files.
 - GitHub passwords and Claude logins are never copied. Sign in on each computer.

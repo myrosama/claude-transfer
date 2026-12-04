@@ -373,6 +373,53 @@ class TransferTests(unittest.TestCase):
         self.A.run("sync", cwd=self.pA)
         self.assertEqual((cfgA / "CLAUDE.md").read_text(), "Answer in English, briefly.\n")
 
+    def test_second_computer_keeps_its_own_global_settings(self):
+        cfgA, cfgB = self.A.home / ".claude", self.B.home / ".claude"
+        (cfgA / "settings.json").write_text(json.dumps({"model": "opus", "enabledPlugins": {"transfer@claude-transfer": True}}))
+        (cfgA / "CLAUDE.md").write_text("Rule from A.\n")
+        # B already has a richer setup of its own (what overwrote the Linux laptop in 2.1.2)
+        (cfgB / "settings.json").write_text(json.dumps({
+            "model": "sonnet", "statusLine": {"type": "command", "command": f"{cfgB}/line.sh"},
+            "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "notify"}]}]},
+            "permissions": {"allow": ["Bash(ls:*)"]}, "enabledPlugins": {"github@official": True}}))
+        (cfgB / "CLAUDE.md").write_text("Rule from B.\n")
+        pB, _ = self.first_sync_and_setup_B()
+        b = json.loads((cfgB / "settings.json").read_text())
+        self.assertEqual(b["model"], "sonnet")                                   # B's own value kept
+        for key in ("statusLine", "hooks", "permissions"):
+            self.assertIn(key, b)                                                # nothing of B's dropped
+        self.assertEqual(b["enabledPlugins"], {"github@official": True, "transfer@claude-transfer": True})
+        self.assertEqual(set((cfgB / "CLAUDE.md").read_text().split()), {"Rule", "from", "A.", "B."})
+        self.B.run("sync", cwd=pB)
+        self.A.run("sync", cwd=self.pA)
+        same = lambda comp: json.loads((comp.home / ".claude" / "settings.json").read_text().replace(str(comp.home), "~"))  # noqa: E731
+        self.assertEqual(same(self.A), same(self.B))
+        self.assertEqual(same(self.A)["model"], "sonnet")   # the computer that joined keeps its value; A adopts it
+        self.assertEqual(json.loads((cfgA / "settings.json").read_text())["statusLine"]["command"], f"{cfgA}/line.sh")
+        # after that, edits flow key by key: a deletion on A and an addition on B both land everywhere
+        a = json.loads((cfgA / "settings.json").read_text())
+        del a["hooks"]
+        (cfgA / "settings.json").write_text(json.dumps(a))
+        b = json.loads((cfgB / "settings.json").read_text())
+        b["theme"] = "dark"
+        (cfgB / "settings.json").write_text(json.dumps(b))
+        self.A.run("sync", cwd=self.pA)
+        self.B.run("sync", cwd=pB)
+        self.A.run("sync", cwd=self.pA)
+        for cfg in (cfgA, cfgB):
+            d = json.loads((cfg / "settings.json").read_text())
+            self.assertNotIn("hooks", d)
+            self.assertEqual(d.get("theme"), "dark")
+
+    def test_merge3(self):
+        L = {"a": 1, "keep": {"x": 1}, "list": [1, 2], "gone": 1}
+        R = {"a": 2, "keep": {"y": 2}, "list": [1, 3], "new": 5}
+        B = {"a": 1, "keep": {}, "list": [1, 2], "gone": 1}
+        self.assertEqual(T.merge3(L, R, B, prefer_local=True),
+                         {"a": 2, "keep": {"x": 1, "y": 2}, "list": [1, 3], "new": 5})   # 'gone' deleted on R
+        self.assertEqual(T.merge3({"m": "mine", "only": 1}, {"m": "theirs", "other": 2}, None, prefer_local=True),
+                         {"m": "mine", "only": 1, "other": 2})                          # first sync: nothing dropped
+
     def test_start_hook_points_out_chats_waiting_in_the_vault(self):
         pB, _ = self.first_sync_and_setup_B()
         self.A.add(self.pA, "fresh", entry("user", "f1", None, str(self.pA), "new idea", sid="fresh"))
