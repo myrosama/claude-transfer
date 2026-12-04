@@ -9,7 +9,7 @@
       "name": "transfer",
       "source": "./plugins/transfer",
       "description": "One command (/transfer) keeps a project's Claude chats, memory and files in a private vault, so you can continue on any computer.",
-      "version": "2.1.0"
+      "version": "2.1.1"
     }
   ]
 }

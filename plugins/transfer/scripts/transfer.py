@@ -40,7 +40,7 @@ import zipfile
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
 
-TOOL_VERSION = "2.1.0"
+TOOL_VERSION = "2.1.1"
 FORMAT = 2
 PART_LIMIT = int(os.environ.get("CLAUDE_TRANSFER_PART_LIMIT") or 45 * 1024 * 1024)  # under GitHub's 50 MB warning
 MAX_FILE = 45 * 1024 * 1024
@@ -1648,8 +1648,8 @@ def rules_for(vp: Path, pj: dict, cfg: dict, mode: Optional[str] = None) -> dict
     if pj.get("file_rules"):
         return pj["file_rules"]
     fj = load_json(vp / "files" / "files.json", None)
-    if fj:
-        return {"skip_dirs": fj.get("skip_dirs", []), "skip_files": fj.get("skip_files", [])}
+    if fj and "skip_dirs" in fj:  # snapshots from before 2.1 recorded no rules: use the defaults
+        return {"skip_dirs": fj["skip_dirs"], "skip_files": fj.get("skip_files", [])}
     return default_rules(cfg)
 
 

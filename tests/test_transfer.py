@@ -320,6 +320,12 @@ class TransferTests(unittest.TestCase):
         self.assertEqual(tree(pB, skip=()), tree(self.pA, skip=()))   # node_modules too
         self.assertIn("1:1", self.B.run("sync", cwd=pB).stdout)       # rule sticks to the project
 
+    def test_snapshot_without_recorded_rules_uses_the_defaults(self):
+        vp = self.tmp / "vp"
+        (vp / "files").mkdir(parents=True)
+        (vp / "files" / "files.json").write_text(json.dumps({"kind": "git", "untracked": []}))  # 2.0-era snapshot
+        self.assertIn("node_modules", T.rules_for(vp, {}, {})["skip_dirs"])
+
     def test_first_restore_makes_an_existing_folder_identical_and_keeps_a_backup(self):
         self.A.run("init", str(self.vault))
         self.A.run("sync", cwd=self.pA)
