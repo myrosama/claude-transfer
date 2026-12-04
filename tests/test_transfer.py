@@ -45,7 +45,7 @@ class Computer:
 
     def run(self, *args, cwd=None, check=True, stdin=None):
         env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "GIT_"))}
-        env.update(GIT_ENV, HOME=str(self.home), PWD=str(cwd or self.home))
+        env.update(GIT_ENV, HOME=str(self.home), PWD=str(cwd or self.home), CLAUDE_TRANSFER_PART_LIMIT="4096")
         p = subprocess.run([sys.executable, str(SCRIPT), *args], cwd=cwd or self.home, env=env, input=stdin,
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         if check and p.returncode != 0:
@@ -73,6 +73,20 @@ class Computer:
         return out
 
 
+def tree(root: Path, skip=("node_modules",)):
+    out = {}
+    for dirpath, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d != ".git" and d not in skip and not os.path.islink(os.path.join(dirpath, d))]
+        rel_dir = Path(dirpath).relative_to(root)
+        if not files and not dirs and rel_dir != Path("."):
+            out[rel_dir.as_posix() + "/"] = "dir"
+        for f in files:
+            pth = Path(dirpath) / f
+            rel = (rel_dir / f).as_posix()
+            out[rel] = ("link", os.readlink(pth)) if pth.is_symlink() else (pth.read_bytes(), bool(pth.stat().st_mode & 0o100))
+    return out
+
+
 class TransferTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp()).resolve()
@@ -86,6 +100,7 @@ class TransferTests(unittest.TestCase):
         self.pA.mkdir(parents=True)
         sh("git", "init", "-q", "-b", "main", cwd=self.pA)
         (self.pA / "main.py").write_text("print('v1')\n")
+        (self.pA / ".gitignore").write_text(".env\nbuild/\nnode_modules/\nassets/\n")
         sh("git", "add", "-A", cwd=self.pA)
         sh("git", "commit", "-qm", "v1", cwd=self.pA)
         sh("git", "remote", "add", "origin", str(self.code), cwd=self.pA)
@@ -95,6 +110,17 @@ class TransferTests(unittest.TestCase):
         sh("git", "commit", "-qm", "util", cwd=self.pA)
         (self.pA / "main.py").write_text("print('v2 wip')\n")       # uncommitted change
         (self.pA / "notes.txt").write_text("todo\n")                # untracked file
+        (self.pA / ".env").write_text(f"API_KEY={FAKE_KEY}\n")       # ignored by git, still travels
+        (self.pA / "build").mkdir()
+        (self.pA / "build" / "out.bin").write_bytes(bytes(range(256)) * 4)
+        (self.pA / "assets").mkdir()
+        (self.pA / "assets" / "big.bin").write_bytes(os.urandom(10000))   # > part limit: split in the vault
+        (self.pA / "run.sh").write_text("#!/bin/sh\necho hi\n")
+        (self.pA / "run.sh").chmod(0o755)
+        os.symlink("main.py", self.pA / "entry.py")
+        (self.pA / "logs").mkdir()                                        # empty folder
+        (self.pA / "node_modules" / "pkg").mkdir(parents=True)
+        (self.pA / "node_modules" / "pkg" / "index.js").write_text("module.exports = 1\n")
         p = str(self.pA)
         self.A.add(self.pA, "s1",
                    entry("user", "u1", None, p, f"fix {p}/main.py"),
@@ -160,6 +186,9 @@ class TransferTests(unittest.TestCase):
         self.assertEqual((pB / "util.py").read_text(), "X = 1\n")
         self.assertEqual((pB / "notes.txt").read_text(), "todo\n")
         self.assertEqual(sh("git", "remote", "get-url", "origin", cwd=pB).strip(), str(self.code))
+        self.assertEqual(tree(pB), tree(self.pA))          # 1:1: .env, build output, big file, symlink, empty dir, exec bit
+        self.assertFalse((pB / "node_modules").exists())   # rebuildable dependency folder skipped by default
+        self.assertEqual(int((pB / ".env").stat().st_mtime), int((self.pA / ".env").stat().st_mtime))
         # chats, rewritten for bob's paths; signed thinking untouched
         rows = self.B.rows(pB, "s1")
         self.assertTrue(all(r["cwd"] == str(pB) for r in rows if "cwd" in r))
@@ -267,16 +296,65 @@ class TransferTests(unittest.TestCase):
         self.assertNotEqual(bad.returncode, 0)
         self.assertIn("Photos App", bad.stdout)                                # tells you what exists
 
-    def test_secrets_block_until_a_policy_is_chosen(self):
+    def test_secrets_sync_as_is_by_default_and_policies_still_work(self):
         self.A.add(self.pA, "s1", entry("user", "k1", "a3", str(self.pA), f"key {FAKE_KEY}"))
         self.A.run("init", str(self.vault))
+        self.A.run("sync", cwd=self.pA)
+        files = sh("git", "ls-tree", "-r", "--name-only", "main", cwd=self.vault).split()
+        everything = "".join(sh("git", "show", f"main:{f}", cwd=self.vault) for f in files
+                             if f.endswith((".jsonl", ".env")))
+        self.assertIn(FAKE_KEY, everything)                                   # chats and .env, keys included
+        self.A.add(self.pA, "s1", entry("user", "k2", "k1", str(self.pA), f"again {FAKE_KEY}"))
+        self.A.run("config", "secrets", "ask")
         p = self.A.run("sync", cwd=self.pA, check=False)
         self.assertEqual(p.returncode, T.EXIT_SECRETS, p.stdout)
         self.A.run("config", "secrets", "redact")
         self.A.run("sync", cwd=self.pA)
-        files = sh("git", "ls-tree", "-r", "--name-only", "main", cwd=self.vault).split()
-        allv = "".join(sh("git", "show", f"main:{f}", cwd=self.vault) for f in files if f.endswith(".jsonl"))
-        self.assertNotIn(FAKE_KEY, allv)
+        chat = next(f for f in sh("git", "ls-tree", "-r", "--name-only", "main", cwd=self.vault).split() if f.endswith("/s1.jsonl"))
+        self.assertNotIn(FAKE_KEY, sh("git", "show", f"main:{chat}", cwd=self.vault))
+
+    def test_everything_mode_is_one_to_one_on_every_computer(self):
+        pB, _ = self.first_sync_and_setup_B()
+        self.A.run("sync", "--files", "everything", cwd=self.pA)
+        self.B.run("sync", cwd=pB)
+        self.assertEqual(tree(pB, skip=()), tree(self.pA, skip=()))   # node_modules too
+        self.assertIn("1:1", self.B.run("sync", cwd=pB).stdout)       # rule sticks to the project
+
+    def test_first_restore_makes_an_existing_folder_identical_and_keeps_a_backup(self):
+        self.A.run("init", str(self.vault))
+        self.A.run("sync", cwd=self.pA)
+        pB = self.B.home / "Desktop" / "My App"
+        sh("git", "clone", "-q", str(self.code), str(pB))
+        (pB / "main.py").write_text("print('old stuff on bob')\n")
+        (pB / "scratch.txt").write_text("bob's leftover\n")
+        (pB / ".env").write_text("OLD=1\n")
+        out = self.B.run("setup", str(self.vault), "--no-plugin", "--no-resume", "--yes").stdout
+        self.assertEqual(tree(pB), tree(self.pA))
+        self.assertIn("kept in", out)
+        self.assertIn("claude-transfer backup", sh("git", "stash", "list", cwd=pB))
+        backups = list((self.B.home / ".claude-transfer" / "backups").rglob(".env"))
+        self.assertTrue(backups and backups[0].read_text() == "OLD=1\n")
+
+    def test_global_claude_setup_follows_you(self):
+        cfgA = self.A.home / ".claude"
+        (cfgA / "CLAUDE.md").write_text("Always answer in English.\n")
+        (cfgA / "agents").mkdir()
+        (cfgA / "agents" / "reviewer.md").write_text("---\nname: reviewer\n---\nReview code.\n")
+        (cfgA / "statusline.sh").write_text("#!/bin/sh\necho ok\n")
+        (cfgA / "settings.json").write_text(json.dumps({"statusLine": {"type": "command", "command": f"{cfgA}/statusline.sh"}}))
+        g = json.loads((self.A.home / ".claude.json").read_text())
+        g["mcpServers"] = {"search": {"command": "srv", "env": {"TOKEN": FAKE_KEY}}}
+        (self.A.home / ".claude.json").write_text(json.dumps(g))
+        pB, _ = self.first_sync_and_setup_B()
+        cfgB = self.B.home / ".claude"
+        self.assertEqual((cfgB / "CLAUDE.md").read_text(), "Always answer in English.\n")
+        self.assertTrue((cfgB / "agents" / "reviewer.md").is_file())
+        self.assertEqual(json.loads((cfgB / "settings.json").read_text())["statusLine"]["command"], f"{cfgB}/statusline.sh")
+        self.assertEqual(json.loads((self.B.home / ".claude.json").read_text())["mcpServers"]["search"]["env"]["TOKEN"], FAKE_KEY)
+        (cfgB / "CLAUDE.md").write_text("Answer in English, briefly.\n")
+        self.B.run("sync", cwd=pB)
+        self.A.run("sync", cwd=self.pA)
+        self.assertEqual((cfgA / "CLAUDE.md").read_text(), "Answer in English, briefly.\n")
 
     def test_start_hook_points_out_chats_waiting_in_the_vault(self):
         pB, _ = self.first_sync_and_setup_B()

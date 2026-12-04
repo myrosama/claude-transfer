@@ -40,9 +40,9 @@ import zipfile
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
 
-TOOL_VERSION = "2.0.0"
+TOOL_VERSION = "2.1.0"
 FORMAT = 2
-PART_LIMIT = 45 * 1024 * 1024   # vault files stay under GitHub's 50 MB warning
+PART_LIMIT = int(os.environ.get("CLAUDE_TRANSFER_PART_LIMIT") or 45 * 1024 * 1024)  # under GitHub's 50 MB warning
 MAX_FILE = 45 * 1024 * 1024
 MAX_ENCODED_LEN = 200           # Claude Code truncates longer encoded paths and appends a hash
 REDACTED = "<REDACTED-BY-CLAUDE-TRANSFER>"
@@ -811,7 +811,7 @@ def get_config() -> dict:
     path = tool_home() / "config.json"
     cfg = load_json(path, {})
     changed = False
-    for k, v in (("machine_id", None), ("auto_sync", False), ("secrets", "ask"), ("branch", "main")):
+    for k, v in (("machine_id", None), ("auto_sync", False), ("secrets", "allow"), ("branch", "main")):
         if k not in cfg:
             cfg[k] = str(uuid.uuid4()) if k == "machine_id" else v
             changed = True
@@ -1046,24 +1046,6 @@ List what's here from a terminal: `python3 ~/.claude-transfer/transfer.py list`.
 """
 
 
-def describe_files(meta: Optional[dict]) -> str:
-    if not meta:
-        return "not synced"
-    if meta.get("kind") == "tree":
-        n = len(meta.get('files') or [])
-        return f"plain folder, {n} file{'s' if n != 1 else ''} (stored in the vault)"
-    remote = meta.get("remote")
-    where = (github_slug(remote) or remote) if remote else "local git repo (history stored in the vault)"
-    bits = [f"{where} @ {meta.get('branch')} {(meta.get('head') or 'empty')[:7]}"]
-    if meta.get("changed_files"):
-        bits.append(f"{meta['changed_files']} uncommitted change(s)")
-    if meta.get("untracked"):
-        bits.append(f"{len(meta['untracked'])} new file(s)")
-    if meta.get("unpushed"):
-        bits.append(f"{meta['unpushed']} unpushed commit(s)")
-    return ", ".join(bits)
-
-
 def one_liner(cfg: dict, only: Optional[str] = None) -> str:
     vault = github_slug(cfg.get("vault_url", "")) or cfg.get("vault_url", "<vault>")
     repo = cfg.get("plugin_repo") or "<owner>/claude-transfer"
@@ -1154,69 +1136,174 @@ def find_pid(vd: Path, st: dict, project: Path, ident: dict) -> str:
 
 # =========================================================================== project files
 
-def _walk_files(root: Path) -> List[str]:
-    out = []
-    for dirpath, dirs, files in os.walk(root):
-        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and not os.path.islink(os.path.join(dirpath, d)))
-        for name in sorted(files):
-            p = Path(dirpath) / name
-            if name in SKIP_FILES or p.is_symlink() or not p.is_file():
+# Rebuilt by package managers, often gigabytes, full of machine-specific binaries. Left out
+# unless a project is synced 1:1 (`/transfer everything`).
+DEFAULT_SKIP_DIRS = ["node_modules", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+                     ".tox", ".gradle", "DerivedData", ".build", "Pods", ".next", ".nuxt", ".turbo", ".parcel-cache"]
+DEFAULT_SKIP_FILES = [".DS_Store", "Thumbs.db"]
+EVERYTHING = {"skip_dirs": [], "skip_files": []}
+
+
+def default_rules(cfg: dict) -> dict:
+    if cfg.get("files") == "everything":
+        return dict(EVERYTHING)
+    return {"skip_dirs": list(DEFAULT_SKIP_DIRS if cfg.get("skip_dirs") is None else cfg["skip_dirs"]),
+            "skip_files": list(DEFAULT_SKIP_FILES)}
+
+
+class HashCache:
+    """sha256 of files, remembered by size and mtime, so re-syncing a big folder is quick."""
+
+    def __init__(self):
+        self.path = tool_home() / "hash-cache.json"
+        self.data = load_json(self.path, {})
+        self.dirty = False
+
+    def sha(self, p: Path) -> str:
+        st_ = p.stat()
+        hit = self.data.get(str(p))
+        if hit and hit[0] == st_.st_size and hit[1] == st_.st_mtime_ns:
+            return hit[2]
+        h = sha256_file(p)
+        self.data[str(p)] = [st_.st_size, st_.st_mtime_ns, h]
+        self.dirty = True
+        return h
+
+    def save(self) -> None:
+        if self.dirty:
+            tool_home().mkdir(parents=True, exist_ok=True)
+            atomic_write_text(self.path, json.dumps(self.data, separators=(",", ":")))
+            self.dirty = False
+
+
+_HASHES: Optional[HashCache] = None
+
+
+def hashes() -> HashCache:
+    global _HASHES
+    if _HASHES is None:
+        _HASHES = HashCache()
+    return _HASHES
+
+
+def walk_project(root: Path, skip_dirs: Set[str], skip_files: Set[str]) -> Tuple[List[str], List[List[str]], List[str]]:
+    """Files, symlinks and empty folders under root. `.git` folders are never walked: git
+    projects travel through their own repo plus a patch and bundles instead."""
+    files: List[str] = []
+    links: List[List[str]] = []
+    empties: List[str] = []
+    for dirpath, dirs, names in os.walk(root):
+        here = Path(dirpath)
+        rel_dir = here.relative_to(root)
+        kept, content = [], 0
+        for d in sorted(dirs):
+            if d == ".git" or d in skip_dirs:
                 continue
-            out.append(p.relative_to(root).as_posix())
-    return out
+            if (here / d).is_symlink():
+                links.append([(rel_dir / d).as_posix(), os.readlink(here / d)])
+                content += 1
+            else:
+                kept.append(d)
+        dirs[:] = kept
+        for name in sorted(names):
+            if name in skip_files:
+                continue
+            full, rel = here / name, (rel_dir / name).as_posix()
+            if full.is_symlink():
+                links.append([rel, os.readlink(full)])
+            elif full.is_file():
+                files.append(rel)
+            else:
+                continue
+            content += 1
+        if rel_dir != Path(".") and not kept and not content:
+            empties.append(rel_dir.as_posix())
+    return files, links, empties
 
 
-def _is_exec(p: Path) -> bool:
-    return bool(p.stat().st_mode & stat.S_IXUSR)
+def store_file(src: Path, dst: Path) -> int:
+    """Copy into the vault, split into parts under PART_LIMIT (GitHub rejects files over 100 MB)."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if src.stat().st_size <= PART_LIMIT:
+        shutil.copy2(src, dst)
+        return 0
+    n = 0
+    with open(src, "rb") as f:
+        for chunk in iter(lambda: f.read(PART_LIMIT), b""):
+            (dst.parent / f"{dst.name}.ctpart{n:03d}").write_bytes(chunk)
+            n += 1
+    return n
+
+
+def store_bytes(data: bytes, dst: Path) -> int:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if len(data) <= PART_LIMIT:
+        dst.write_bytes(data)
+        return 0
+    for n, i in enumerate(range(0, len(data), PART_LIMIT)):
+        (dst.parent / f"{dst.name}.ctpart{n:03d}").write_bytes(data[i:i + PART_LIMIT])
+    return (len(data) + PART_LIMIT - 1) // PART_LIMIT
+
+
+def materialize(src: Path, parts: int, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.is_symlink() or dst.exists():
+        dst.unlink()
+    if not parts:
+        shutil.copyfile(src, dst)
+        return
+    tmp = dst.with_name(f".{dst.name}.ct-tmp")
+    with open(tmp, "wb") as out:
+        for i in range(parts):
+            out.write((src.parent / f"{src.name}.ctpart{i:03d}").read_bytes())
+    os.replace(tmp, dst)
 
 
 class FilesSnapshot:
-    """What a project's working files look like right now, and a digest of it."""
+    """A project's working files right now. Git projects: commit, branch, uncommitted changes
+    (patch), every other file not in git (untracked AND ignored, e.g. .env), symlinks, empty
+    folders. Plain folders: everything. Minus the project's skip rules."""
 
-    def __init__(self, project: Path):
+    def __init__(self, project: Path, rules: dict):
         self.project = project
-        self.skipped: List[str] = []
+        self.rules = rules
+        skip_d, skip_f = set(rules.get("skip_dirs", [])), set(rules.get("skip_files", []))
         self.patch = b""
+        m = {"kind": "tree", "remote": None, "head": None, "branch": None, "unpushed": 0, "changed_files": 0}
+        files, links, empties = walk_project(project, skip_d, skip_f) if project.is_dir() else ([], [], [])
         if (project / ".git").exists() and git_toplevel(project) == project:
-            self._git()
-        else:
-            self._tree()
-
-    def _entry(self, rel: str) -> Optional[dict]:
-        p = self.project / rel
-        if p.stat().st_size > MAX_FILE:
-            self.skipped.append(rel)
-            return None
-        return {"path": rel, "sha": sha256_file(p), "exec": _is_exec(p)}
-
-    def _git(self) -> None:
-        pr = self.project
-        remote = git_out(pr, "remote", "get-url", "origin")
-        head = git_out(pr, "rev-parse", "-q", "--verify", "HEAD")
-        branch = git_out(pr, "symbolic-ref", "-q", "--short", "HEAD") or "HEAD"
-        if head:
-            self.patch = git(pr, "-c", "core.quotepath=true", "-c", "diff.noprefix=false", "-c",
-                             "diff.mnemonicprefix=false", "diff", "--binary", "--full-index", "--no-color",
-                             "--no-ext-diff", "HEAD", binary=True).stdout
-        raw = git(pr, "ls-files", "--others", "--exclude-standard", "-z").stdout
-        untracked = [e for e in (self._entry(r) for r in sorted(r for r in raw.split("\0") if r)) if e]
-        unpushed = 0
-        if remote and head:
-            unpushed = int(git_out(pr, "rev-list", "--count", "HEAD", "--not", "--remotes=origin") or 0)
-        h = hashlib.sha256(f"{head}\n{branch}\n".encode())
+            pr = project
+            m["remote"] = git_out(pr, "remote", "get-url", "origin")
+            m["head"] = git_out(pr, "rev-parse", "-q", "--verify", "HEAD")
+            m["branch"] = git_out(pr, "symbolic-ref", "-q", "--short", "HEAD") or "HEAD"
+            m["kind"] = "git" if m["remote"] else "git-local"
+            if m["head"]:
+                self.patch = git(pr, "-c", "core.quotepath=true", "-c", "diff.noprefix=false", "-c",
+                                 "diff.mnemonicprefix=false", "diff", "--binary", "--full-index", "--no-color",
+                                 "--no-ext-diff", "HEAD", binary=True).stdout
+                m["changed_files"] = len(re.findall(rb"^diff --git ", self.patch, re.M))
+            tracked = set(git(pr, "ls-files", "-z").stdout.split("\0"))
+            files = [f for f in files if f not in tracked]
+            links = [ln for ln in links if ln[0] not in tracked]
+            if m["remote"] and m["head"]:
+                m["unpushed"] = int(git_out(pr, "rev-list", "--count", "HEAD", "--not", "--remotes=origin") or 0)
+        entries = []
+        for rel in files:
+            pth = project / rel
+            st_ = pth.stat()
+            entries.append({"path": rel, "sha": hashes().sha(pth), "exec": bool(st_.st_mode & stat.S_IXUSR),
+                            "size": st_.st_size, "mtime": st_.st_mtime})
+        h = hashlib.sha256(f"{m['kind']}\n{m['head']}\n{m['branch']}\n".encode())
         h.update(self.patch)
-        for e in untracked:
-            h.update(f"{e['path']}\0{e['sha']}\0{e['exec']}\n".encode())
-        self.meta = {"kind": "git" if remote else "git-local", "remote": remote, "head": head, "branch": branch,
-                     "changed_files": len(re.findall(rb"^diff --git ", self.patch, re.M)),
-                     "untracked": untracked, "unpushed": unpushed, "digest": h.hexdigest()}
-
-    def _tree(self) -> None:
-        files = [e for e in (self._entry(r) for r in _walk_files(self.project)) if e] if self.project.is_dir() else []
-        h = hashlib.sha256(b"tree\n")
-        for e in files:
-            h.update(f"{e['path']}\0{e['sha']}\0{e['exec']}\n".encode())
-        self.meta = {"kind": "tree", "files": files, "digest": h.hexdigest()}
+        for e in entries:
+            h.update(f"F{e['path']}\0{e['sha']}\0{e['exec']}\n".encode())
+        for rel, target in links:
+            h.update(f"L{rel}\0{target}\n".encode())
+        for d in empties:
+            h.update(f"D{d}\n".encode())
+        m.update(files=entries, links=links, dirs=empties, digest=h.hexdigest(),
+                 skip_dirs=sorted(skip_d), skip_files=sorted(skip_f))
+        self.meta = m
 
     @property
     def digest(self) -> str:
@@ -1224,49 +1311,66 @@ class FilesSnapshot:
 
     @property
     def clean(self) -> bool:
-        return self.meta["kind"] != "tree" and not self.patch and not self.meta["untracked"]
+        return self.meta["kind"] != "tree" and not self.patch and not self.meta["files"] and not self.meta["links"]
+
+    def summary(self) -> dict:
+        m = self.meta
+        out = {k: m[k] for k in ("kind", "remote", "head", "branch", "digest", "changed_files", "unpushed")}
+        out.update(n_files=len(m["files"]), n_bytes=sum(e["size"] for e in m["files"]),
+                   one_to_one=not m["skip_dirs"] and not m["skip_files"])
+        return out
 
     def describe(self) -> str:
-        m = self.meta
-        if m["kind"] == "tree":
-            return f"{len(m['files'])} files"
-        bits = [f"{m['branch']}@{(m['head'] or 'empty')[:7]}"]
-        if m["changed_files"]:
-            bits.append(f"{m['changed_files']} uncommitted change(s)")
-        if m["untracked"]:
-            bits.append(f"{len(m['untracked'])} new file(s)")
-        if m["unpushed"]:
-            bits.append(f"{m['unpushed']} unpushed commit(s)")
-        return ", ".join(bits)
+        return describe_files(self.summary())
 
     def write_to(self, vf: Path) -> List[str]:
-        """Store the snapshot in the vault (files/). Returns warnings."""
-        warnings = [f"skipped {r} (over {human(MAX_FILE)})" for r in self.skipped]
+        warnings = []
         shutil.rmtree(vf, ignore_errors=True)
         vf.mkdir(parents=True)
-        m = self.meta
-        if m["kind"] == "tree":
-            for e in m["files"]:
-                dst = vf / "tree" / e["path"]
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(self.project / e["path"], dst)
-        else:
-            if self.patch:
-                (vf / "worktree.patch").write_bytes(self.patch)
-            for e in m["untracked"]:
-                dst = vf / "untracked" / e["path"]
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(self.project / e["path"], dst)
-            if m["head"] and (m["kind"] == "git-local" or m["unpushed"]):
-                name = "repo.bundle" if m["kind"] == "git-local" else "unpushed.bundle"
-                ref = m["branch"] if m["branch"] != "HEAD" else "HEAD"
-                args = ["--all"] if m["kind"] == "git-local" else [ref, "--not", "--remotes=origin"]
-                git(self.project, "bundle", "create", str(vf / name), *args, check=False)
-                if (vf / name).is_file() and (vf / name).stat().st_size > 95 * 1024 * 1024:
-                    (vf / name).unlink()
-                    warnings.append(f"{name} is over GitHub's 100 MB limit; push your commits to the project's own remote instead")
+        m = json.loads(json.dumps(self.meta))
+        for e in m["files"]:
+            n = store_file(self.project / e["path"], vf / "files" / e["path"])
+            if n:
+                e["parts"] = n
+        if self.patch:
+            m["patch_parts"] = store_bytes(self.patch, vf / "worktree.patch")
+        if m["head"] and (m["kind"] == "git-local" or m["unpushed"]):
+            name = "repo.bundle" if m["kind"] == "git-local" else "unpushed.bundle"
+            ref = m["branch"] if m["branch"] != "HEAD" else "HEAD"
+            args = ["--all"] if m["kind"] == "git-local" else [ref, "--not", "--remotes=origin"]
+            tmp = vf / f".{name}.tmp"
+            git(self.project, "bundle", "create", str(tmp), *args, check=False)
+            if tmp.is_file():
+                m["bundle"] = name
+                m["bundle_parts"] = store_file(tmp, vf / name)
+                tmp.unlink()
+            else:
+                warnings.append(f"couldn't bundle unpushed commits ({name})")
+        total = sum(e["size"] for e in m["files"])
+        if total > 1024 ** 3:
+            warnings.append(f"{human(total)} of files in this project's snapshot; the vault repo grows by changed files on each sync")
         save_json(vf / "files.json", m)
         return warnings
+
+
+def describe_files(summary: Optional[dict]) -> str:
+    if not summary:
+        return "not synced"
+    n = summary.get("n_files", 0)
+    size = f", {human(summary['n_bytes'])}" if summary.get("n_bytes") else ""
+    mode = " (1:1, everything)" if summary.get("one_to_one") else ""
+    if summary.get("kind") == "tree":
+        return f"plain folder, {n} file{'s' if n != 1 else ''}{size}{mode}"
+    remote = summary.get("remote")
+    where = (github_slug(remote) or remote) if remote else "local git repo (history in the vault)"
+    bits = [f"{where} @ {summary.get('branch')} {(summary.get('head') or 'empty')[:7]}"]
+    if summary.get("changed_files"):
+        bits.append(f"{summary['changed_files']} uncommitted change(s)")
+    if n:
+        bits.append(f"{n} file(s) outside git, like .env{size}")
+    if summary.get("unpushed"):
+        bits.append(f"{summary['unpushed']} unpushed commit(s)")
+    return ", ".join(bits) + mode
 
 
 def _has_commit(repo: Path, sha: str) -> bool:
@@ -1279,71 +1383,275 @@ def _fetch_bundle(repo: Path, bundle: Path) -> None:
         git(repo, "fetch", "-q", str(bundle), ref, check=False)
 
 
-def apply_files(project: Path, vf: Path, meta: dict) -> None:
-    """Make `project` match the snapshot. Callers check first that this loses nothing."""
+def apply_files(project: Path, vf: Path, force: bool = False, backup: Optional[Path] = None) -> None:
+    """Make `project` identical to the vault's snapshot: same files, names, contents, modes,
+    times, symlinks, empty folders. Without `force`, callers make sure nothing is lost; with
+    `force`, whatever differed here is kept in `backup` (plus a git stash and branch)."""
+    meta = load_json(vf / "files.json", {})
     kind = meta["kind"]
-    if kind == "tree":
-        project.mkdir(parents=True, exist_ok=True)
-        incoming = {e["path"]: e for e in meta["files"]}
-        local = set(_walk_files(project))
+    skip_d, skip_f = set(meta.get("skip_dirs", [])), set(meta.get("skip_files", []))
+    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+
+    def keep(rel: str) -> None:
+        if not backup:
+            return
+        src, dst = project / rel, backup / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if src.is_symlink():
+            return
+        if src.is_dir():
+            shutil.copytree(src, dst, symlinks=True, dirs_exist_ok=True)
+        elif src.is_file():
+            shutil.copy2(src, dst)
+
+    with tempfile.TemporaryDirectory() as td:
+        tracked: Set[str] = set()
+        if kind != "tree":
+            if not (project / ".git").exists():
+                if project.exists() and any(project.iterdir()):
+                    if not (force and backup):
+                        raise TransferError(f"{project} exists and is not a git checkout; left it alone.")
+                    backup.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(project), str(backup / "previous-folder"))
+                project.parent.mkdir(parents=True, exist_ok=True)
+                if project.exists():
+                    project.rmdir()
+                if kind == "git":
+                    p = run(["git", "clone", "-q", meta["remote"], str(project)], check=False)
+                    if p.returncode != 0:
+                        raise TransferError(f"Couldn't clone the project repo {meta['remote']}:\n{p.stderr.strip()}")
+                else:
+                    bundle = Path(td) / "repo.bundle"
+                    materialize(vf / "repo.bundle", meta.get("bundle_parts", 0), bundle)
+                    git(project.parent, "clone", "-q", str(bundle), str(project))
+                    git(project, "remote", "remove", "origin", check=False)
+            elif force:
+                if git_out(project, "rev-parse", "-q", "--verify", "HEAD"):
+                    git(project, "branch", "-f", f"claude-transfer-backup-{stamp}", "HEAD", check=False)
+                if git(project, "status", "--porcelain", check=False).stdout.strip():
+                    git(project, "stash", "push", "--include-untracked", "-q", "-m", f"claude-transfer backup {stamp}", check=False)
+            elif git_out(project, "rev-parse", "-q", "--verify", "HEAD"):
+                git(project, "reset", "-q", "--hard")
+            head = meta.get("head")
+            if head:
+                if not _has_commit(project, head) and kind == "git":
+                    git(project, "fetch", "-q", "origin", check=False)
+                if not _has_commit(project, head) and meta.get("bundle"):
+                    bundle = Path(td) / meta["bundle"]
+                    materialize(vf / meta["bundle"], meta.get("bundle_parts", 0), bundle)
+                    _fetch_bundle(project, bundle)
+                if not _has_commit(project, head):
+                    raise TransferError(f"Commit {head[:10]} isn't available (not pushed to the project's remote?).")
+                if meta.get("branch") and meta["branch"] != "HEAD":
+                    git(project, "checkout", "-q", "-f", "-B", meta["branch"], head)
+                else:
+                    git(project, "checkout", "-q", "-f", "--detach", head)
+            if "patch_parts" in meta:
+                patch = Path(td) / "worktree.patch"
+                materialize(vf / "worktree.patch", meta["patch_parts"], patch)
+                git(project, "apply", "--binary", "--whitespace=nowarn", str(patch))
+            tracked = set(git(project, "ls-files", "-z").stdout.split("\0"))
+        else:
+            project.mkdir(parents=True, exist_ok=True)
+
+        local_files, local_links, _ = walk_project(project, skip_d, skip_f)
+        incoming = {e["path"]: e for e in meta.get("files", [])}
+        inc_links = {rel: target for rel, target in meta.get("links", [])}
+        for rel in sorted(set(local_files) - tracked - set(incoming) - set(inc_links)):
+            keep(rel)
+            (project / rel).unlink()
+        for rel, _t in local_links:
+            if rel not in tracked and rel not in inc_links:
+                (project / rel).unlink()
         for rel, e in incoming.items():
             dst = project / rel
-            if not dst.is_file() or sha256_file(dst) != e["sha"]:
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(vf / "tree" / rel, dst)
+            if dst.is_dir() and not dst.is_symlink():
+                keep(rel)
+                shutil.rmtree(dst)
+            if dst.is_symlink() or not dst.is_file() or hashes().sha(dst) != e["sha"]:
+                if dst.is_file() and not dst.is_symlink():
+                    keep(rel)
+                materialize(vf / "files" / rel, e.get("parts", 0), dst)
             mode = dst.stat().st_mode
-            dst.chmod(mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH if e["exec"] else mode & ~(stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH))
-        snapshot_paths = {e["path"] for e in FilesSnapshot(project).meta["files"]}  # never oversized ones
-        for rel in (local & snapshot_paths) - set(incoming):
-            (project / rel).unlink()
-        return
-    if not (project / ".git").exists():
-        if project.exists() and any(project.iterdir()):
-            raise TransferError(f"{project} exists and is not a git checkout; left it alone.")
-        project.parent.mkdir(parents=True, exist_ok=True)
-        if project.exists():
-            project.rmdir()
-        if kind == "git":
-            p = run(["git", "clone", "-q", meta["remote"], str(project)], check=False)
-            if p.returncode != 0:
-                raise TransferError(f"Couldn't clone the project repo {meta['remote']}:\n{p.stderr.strip()}")
-        else:
-            git(project.parent, "clone", "-q", str(vf / "repo.bundle"), str(project))
-            git(project, "remote", "remove", "origin", check=False)
-    head = meta.get("head")
-    if head:
-        if not _has_commit(project, head) and kind == "git":
-            git(project, "fetch", "-q", "origin", check=False)
-        for b in ("unpushed.bundle", "repo.bundle"):
-            if not _has_commit(project, head) and (vf / b).is_file():
-                _fetch_bundle(project, vf / b)
-        if not _has_commit(project, head):
-            raise TransferError(f"Commit {head[:10]} isn't available (not pushed to the project's remote?).")
-        if meta.get("branch") and meta["branch"] != "HEAD":
-            git(project, "checkout", "-q", "-B", meta["branch"], head)
-        else:
-            git(project, "checkout", "-q", "--detach", head)
-    if (vf / "worktree.patch").is_file():
-        git(project, "apply", "--binary", "--whitespace=nowarn", str(vf / "worktree.patch"))
-    for e in meta.get("untracked", []):
-        dst = project / e["path"]
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(vf / "untracked" / e["path"], dst)
-
-
-def discard_local_changes(project: Path, snap: FilesSnapshot) -> None:
-    """Only called when the local state is exactly what was last synced (so it is already in
-    the vault's history)."""
-    if snap.meta["kind"] != "tree" and snap.meta.get("head"):
-        git(project, "reset", "-q", "--hard")
-        for e in snap.meta.get("untracked", []):  # only files the vault has a copy of
+            xbits = stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
+            dst.chmod(mode | xbits if e["exec"] else mode & ~xbits)
+            os.utime(dst, (e["mtime"], e["mtime"]))
+        for rel, target in inc_links.items():
+            dst = project / rel
+            if dst.is_symlink() and os.readlink(dst) == target:
+                continue
+            if dst.is_symlink() or dst.is_file():
+                dst.unlink()
+            elif dst.is_dir():
+                keep(rel)
+                shutil.rmtree(dst)
+            dst.parent.mkdir(parents=True, exist_ok=True)
             try:
-                (project / e["path"]).unlink()
+                os.symlink(target, dst)
             except OSError:
                 pass
+        for d in meta.get("dirs", []):
+            (project / d).mkdir(parents=True, exist_ok=True)
+
+
+# =========================================================================== global Claude setup
+
+USER_TOP_FILES = ["CLAUDE.md", "settings.json", "keybindings.json"]
+USER_DIRS = ["agents", "commands", "skills", "output-styles", "hooks", "scripts", "rules"]
+USER_SKIP_PREFIXES = ("skills/synced/",)  # claude.ai skills sync themselves
+
+
+class UserConfigSync:
+    """Your global Claude Code setup: CLAUDE.md, settings, agents, commands, skills, output
+    styles, hook scripts, user-level MCP servers and installed plugins. Two-way; on a computer's
+    first sync the vault's copy wins (yours is backed up), after that the newer edit wins."""
+
+    def __init__(self, vd: Path, st: dict):
+        self.base = vd / "user"
+        self.cfg = config_dir()
+        self.home = str(Path.home())
+        self.rw = PathRewriter([(str(self.cfg), T_CFG), (self.home, T_HOME)])
+        self.values = {T_CFG: str(self.cfg), T_HOME: self.home}
+        self.first = not st.get("user_synced")
+        self.backups = tool_home() / "backups" / dt.datetime.now().strftime("%Y%m%d-%H%M%S") / "user-config"
+        self.got = self.sent = 0
+        self.notes: List[str] = []
+
+    def _local_files(self) -> Dict[str, Path]:
+        out: Dict[str, Path] = {}
+        if not self.cfg.is_dir():
+            return out
+        for name in USER_TOP_FILES:
+            if (self.cfg / name).is_file():
+                out[name] = self.cfg / name
+        for p in self.cfg.iterdir():
+            if p.is_file() and p.suffix in (".sh", ".py", ".js", ".mjs", ".ts", ".md") and p.name not in out:
+                out[p.name] = p
+        for d in USER_DIRS:
+            if (self.cfg / d).is_dir():
+                for p in (self.cfg / d).rglob("*"):
+                    rel = p.relative_to(self.cfg).as_posix()
+                    if p.is_file() and not p.is_symlink() and not rel.startswith(USER_SKIP_PREFIXES):
+                        out[rel] = p
+        return out
+
+    def _tok(self, b: bytes) -> bytes:
+        try:
+            return self.rw.text(b.decode("utf-8")).encode("utf-8")
+        except UnicodeDecodeError:
+            return b
+
+    def _detok(self, b: bytes, as_json: bool) -> bytes:
+        try:
+            s = b.decode("utf-8")
+        except UnicodeDecodeError:
+            return b
+        if TOKEN_MARK not in s:
+            return b
+        for k, v in self.values.items():
+            s = s.replace(k, json.dumps(v)[1:-1] if as_json else v)
+        return s.encode("utf-8")
+
+    def run(self) -> None:
+        index_path = self.base / "index.json"
+        index = load_json(index_path, {})
+        local = self._local_files()
+        files = self.base / "files"
+        remote = {p.relative_to(files).as_posix() for p in files.rglob("*") if p.is_file()} if files.is_dir() else set()
+        for rel in sorted(set(local) | remote):
+            l, v = self.cfg / rel, files / rel
+            lb = l.read_bytes() if rel in local else None
+            vb = self._detok(v.read_bytes(), rel.endswith(".json")) if rel in remote else None
+            if lb == vb:
+                continue
+            rec = index.get(rel, {})
+            if lb is None or (vb is not None and (self.first or rec.get("mtime", 0) > l.stat().st_mtime)):
+                if lb is not None:
+                    dst = self.backups / rel
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(l, dst)
+                atomic_write_bytes(l, vb, 0o755 if rec.get("exec") else 0o644)
+                if rec.get("mtime"):
+                    os.utime(l, (rec["mtime"], rec["mtime"]))
+                self.got += 1
+            else:
+                v.parent.mkdir(parents=True, exist_ok=True)
+                atomic_write_bytes(v, self._tok(lb), 0o644)
+                index[rel] = {"mtime": l.stat().st_mtime, "exec": bool(l.stat().st_mode & stat.S_IXUSR)}
+                self.sent += 1
+        if self.got or self.sent or not index_path.exists():
+            save_json(index_path, index)
+        self._mcp()
+        self._plugins_record()
+        if self.got:
+            self.notes.append(f"global Claude setup: {self.got} file(s) received" + (f" (previous ones in {self.backups})" if self.backups.exists() else ""))
+
+    def _mcp(self) -> None:
+        """User-level MCP servers (top of ~/.claude.json), merged by name, keys included."""
+        gc = global_config_file()
+        g = load_json(gc, None)
+        vf = self.base / "mcp.json"
+        vault = json.loads(self._detok(vf.read_bytes(), True)) if vf.is_file() else {}
+        local = (g or {}).get("mcpServers") or {}
+        merged = dict(vault)
+        merged.update({n: c for n, c in local.items() if n not in vault})
+        if merged != vault:
+            atomic_write_bytes(vf, self._tok(json.dumps(merged, indent=2, sort_keys=True).encode()), 0o644)
+        add = {n: c for n, c in vault.items() if n not in local}
+        if g is not None and add:
+            g.setdefault("mcpServers", {}).update(add)
+            atomic_write_text(gc, json.dumps(g, indent=2, ensure_ascii=False) + "\n", 0o600)
+            self.notes.append(f"MCP servers received: {', '.join(sorted(add))} (restart Claude to load them)")
+
+    def _plugins_record(self) -> None:
+        known = load_json(self.cfg / "plugins" / "known_marketplaces.json", {})
+        installed = load_json(self.cfg / "plugins" / "installed_plugins.json", {}).get("plugins", {})
+        vf = self.base / "plugins.json"
+        vault = load_json(vf, {"marketplaces": {}, "plugins": []})
+        mk = dict(vault.get("marketplaces", {}))
+        for name, d in known.items():
+            if isinstance(d, dict) and isinstance(d.get("source"), dict) and d["source"].get("source") in ("github", "git", "url"):
+                mk.setdefault(name, d["source"])
+        plugins = sorted(set(vault.get("plugins", [])) | set(installed))
+        new = {"marketplaces": mk, "plugins": plugins}
+        if new != vault:
+            save_json(vf, new)
+
+    def install_missing_plugins(self, claude: Optional[str]) -> None:
+        if not claude:
+            return
+        vault = load_json(self.base / "plugins.json", {})
+        known = load_json(self.cfg / "plugins" / "known_marketplaces.json", {})
+        installed = set(load_json(self.cfg / "plugins" / "installed_plugins.json", {}).get("plugins", {}))
+        for name, src in (vault.get("marketplaces") or {}).items():
+            if name not in known:
+                spec = src.get("repo") or src.get("url")
+                if spec:
+                    run([claude, "plugin", "marketplace", "add", spec], check=False)
+        added = []
+        for key in vault.get("plugins") or []:
+            if key not in installed and run([claude, "plugin", "install", key], check=False).returncode == 0:
+                added.append(key)
+        if added:
+            self.notes.append(f"plugins installed: {', '.join(added)}")
 
 
 # =========================================================================== one project
+
+def rules_for(vp: Path, pj: dict, cfg: dict, mode: Optional[str] = None) -> dict:
+    """Which files a project's snapshot leaves out. Stored per project in the vault, so every
+    computer uses the same rules: `--files everything` (1:1) or `--files default`."""
+    if mode == "everything":
+        pj["file_rules"] = dict(EVERYTHING)
+    elif mode == "default":
+        pj["file_rules"] = default_rules(cfg)
+    if pj.get("file_rules"):
+        return pj["file_rules"]
+    fj = load_json(vp / "files" / "files.json", None)
+    if fj:
+        return {"skip_dirs": fj.get("skip_dirs", []), "skip_files": fj.get("skip_files", [])}
+    return default_rules(cfg)
+
 
 class ProjectSync:
     def __init__(self, project: Path, pid: str, vd: Path, cfg: dict, st: dict, args):
@@ -1368,7 +1676,8 @@ class ProjectSync:
         self.new_forks: Dict[str, dict] = {}
         self._snap: Optional[FilesSnapshot] = None
         self.policy = "allow" if getattr(args, "allow_secrets", False) else \
-            "redact" if getattr(args, "redact_secrets", False) else cfg.get("secrets", "ask")
+            "redact" if getattr(args, "redact_secrets", False) else cfg.get("secrets", "allow")
+        self.rules = rules_for(self.vp, self.pj, cfg, getattr(args, "files", None))
 
     # ------------------------------------------------------------------ helpers
     def backup(self, path: Path) -> None:
@@ -1387,7 +1696,7 @@ class ProjectSync:
 
     def snap(self) -> FilesSnapshot:
         if self._snap is None:
-            self._snap = FilesSnapshot(self.project)
+            self._snap = FilesSnapshot(self.project, self.rules)
         return self._snap
 
     def vault_sessions_meta(self) -> dict:
@@ -1642,59 +1951,62 @@ class ProjectSync:
                         shutil.copy2(p, dst / p.name)
 
     # ------------------------------------------------------------------ files
-    def files_in(self) -> None:
-        """Bring the vault's files here when that loses nothing: the folder is missing, or it
-        is exactly what this machine last synced, or (git) it is clean and behind."""
-        meta = self.pj.get("files")
+    def files_in(self, force: bool = False) -> None:
+        """Bring the vault's files here when that loses nothing: the folder is missing, it is
+        exactly what this computer last synced, or (git) it is clean and behind. With `force`
+        (first restore on a computer) make it identical anyway, keeping what was here."""
+        summary = self.pj.get("files")
         vf = self.vp / "files"
-        if not meta or not (vf / "files.json").is_file():
+        if not summary or not (vf / "files.json").is_file():
             return
-        last = self.st.get("files_digest")
+        src = self.pj.get("files_from", "the vault")
         if not self.project.exists():
-            apply_files(self.project, vf, meta)
+            apply_files(self.project, vf)
             self._snap = None
-            self.files_status = f"received from {self.pj.get('files_from', 'the vault')} ({FilesSnapshot(self.project).describe()})"
+            self.files_status = f"received from {src}: {self.snap().describe()}"
             return
         snap = self.snap()
-        if snap.digest == meta["digest"]:
+        if snap.digest == summary["digest"]:
             return
-        if meta["kind"] != snap.meta["kind"]:
-            return
-        if meta["kind"] == "git" and normalize_remote(snap.meta.get("remote") or "") != normalize_remote(meta.get("remote") or ""):
-            return
-        behind = (snap.clean and meta["kind"] != "tree" and
-                  (not snap.meta.get("head") or not meta.get("head") or snap.meta["head"] == meta["head"] or
-                   git(self.project, "merge-base", "--is-ancestor", snap.meta["head"], meta["head"], check=False).returncode == 0))
-        if snap.digest == last or behind:
-            if snap.digest == last:
-                discard_local_changes(self.project, snap)
-            apply_files(self.project, vf, meta)
+        meta = load_json(vf / "files.json", {})
+        same = meta.get("kind") == snap.meta["kind"] and (
+            meta.get("kind") != "git" or normalize_remote(meta.get("remote") or "") == normalize_remote(snap.meta.get("remote") or ""))
+        behind = same and snap.clean and (
+            not snap.meta["head"] or not meta.get("head") or snap.meta["head"] == meta["head"] or
+            git(self.project, "merge-base", "--is-ancestor", snap.meta["head"], meta["head"], check=False).returncode == 0)
+        if same and (snap.digest == self.st.get("files_digest") or behind):
+            apply_files(self.project, vf)
             self._snap = None
-            self.files_status = f"received from {self.pj.get('files_from', 'the vault')} ({self.snap().describe()})"
+            self.files_status = f"received from {src}: {self.snap().describe()}"
+        elif force:
+            backup = self.backups / "files"
+            apply_files(self.project, vf, force=True, backup=backup)
+            self._snap = None
+            self.files_status = f"made identical to {src}'s copy: {self.snap().describe()}"
+            extra = " and in git (stash + branch claude-transfer-backup-*)" if meta.get("kind") != "tree" else ""
+            self.notes.append(f"what was in this folder before is kept in {backup}{extra}")
 
     def files_out(self) -> None:
         if not self.project.is_dir():
             return
         snap = self.snap()
-        meta = self.pj.get("files")
+        summary = self.pj.get("files")
         last = self.st.get("files_digest")
-        if meta and snap.digest == meta.get("digest"):
-            self.files_status = self.files_status or f"in sync ({snap.describe()})"
+        if summary and snap.digest == summary.get("digest"):
+            self.files_status = self.files_status or f"in sync: {snap.describe()}"
             return
-        if meta and meta.get("digest") != last and (self.vp / "files" / "files.json").is_file():
+        if summary and summary.get("digest") != last and (self.vp / "files" / "files.json").is_file():
             stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
             keep = self.vp / "conflicts" / f"{stamp}-{self.pj.get('files_from', 'other')}"
             shutil.copytree(self.vp / "files", keep)
             self.notes.append(f"files changed on both computers: kept this computer's, the other version is saved "
                               f"in the vault at projects/{self.pid}/conflicts/{keep.name}")
-        if self.policy != "allow":
+        if self.policy == "ask":
             texts = [("worktree.patch", snap.patch.decode("utf-8", "replace"))]
-            rels = [e["path"] for e in snap.meta.get("untracked") or snap.meta.get("files") or []]
-            for rel in rels:
-                p = self.project / rel
-                if p.stat().st_size < 2 * 1024 * 1024:
+            for e in snap.meta["files"]:
+                if e["size"] < 2 * 1024 * 1024:
                     try:
-                        texts.append((rel, p.read_text(encoding="utf-8")))
+                        texts.append((e["path"], (self.project / e["path"]).read_text(encoding="utf-8")))
                     except (UnicodeDecodeError, OSError):
                         pass
             for where, t in texts:
@@ -1703,15 +2015,15 @@ class ProjectSync:
                     self.secrets.add(f"file {where}", hits)
         for w in snap.write_to(self.vp / "files"):
             self.notes.append(w)
-        self.pj["files"] = snap.meta
+        self.pj["files"] = snap.summary()
         self.pj["files_from"] = self.host
-        self.files_status = f"sent ({snap.describe()})"
+        self.files_status = f"sent: {snap.describe()}"
 
     # ------------------------------------------------------------------ phases
-    def merge_in(self, files: bool = True) -> None:
+    def merge_in(self, files: bool = True, force_files: bool = False) -> None:
         if files:
             try:
-                self.files_in()
+                self.files_in(force_files)
             except TransferError as e:
                 self.notes.append(f"files not updated: {e}")
                 self.project.mkdir(parents=True, exist_ok=True)
@@ -1834,10 +2146,17 @@ def cmd_sync(args) -> int:
             if attempt:
                 vault_update(vd, branch)
             st = load_state()
+            us = None
+            if not args.no_global:
+                us = UserConfigSync(vd, st)
+                us.run()
+                us.install_missing_plugins(find_claude())
             pid = find_pid(vd, st, project, project_identity(project))
             ps = ProjectSync(project, pid, vd, cfg, st, args)
             ps.merge_in(files=not args.no_files)
             ps.pack_out(handoff, files=not args.no_files)
+            if us:
+                ps.notes = us.notes + ps.notes
             if ps.secrets.total and ps.policy == "ask":
                 raise TransferError(
                     f"Possible secrets in what would be synced (nothing was pushed):\n{ps.secrets.render()}\n"
@@ -1854,6 +2173,8 @@ def cmd_sync(args) -> int:
                 say("Vault changed meanwhile; merging again…")
                 continue
             ps.record_state(st)
+            if us:
+                st["user_synced"] = True
             save_state(st)
             install_self()
             report_sync(ps, cfg, res)
@@ -1899,6 +2220,11 @@ def cmd_pull(args) -> int:
         if not (vd / "projects" / pid).is_dir():
             say(f"The vault has nothing for {project.name} yet. Run /transfer to add it.")
             return 0
+        if not args.no_global:
+            us = UserConfigSync(vd, st)
+            us.run()
+            us.install_missing_plugins(find_claude())
+            st["user_synced"] = True
         ps = ProjectSync(project, pid, vd, cfg, st, args)
         ps.merge_in(files=not args.no_files)
         ps.record_state(st)
@@ -1911,8 +2237,13 @@ def cmd_pull(args) -> int:
     return 0
 
 
+def find_claude() -> Optional[str]:
+    local = Path.home() / ".local" / "bin" / "claude"
+    return shutil.which("claude") or (str(local) if local.exists() else None)
+
+
 def ensure_claude_cli(interactive: bool) -> Optional[str]:
-    claude = shutil.which("claude") or (str(Path.home() / ".local/bin/claude") if (Path.home() / ".local/bin/claude").exists() else None)
+    claude = find_claude()
     if claude:
         return claude
     say("Claude Code is not installed on this computer.")
@@ -2030,10 +2361,19 @@ def cmd_setup(args) -> int:
             if p.returncode != 0 and "already" not in (p.stdout + p.stderr).lower():
                 say(f"  (plugin install: {(p.stderr or p.stdout).strip()[:200]})")
         st = load_state()
+        if not args.no_global:
+            us = UserConfigSync(vd, st)
+            us.run()
+            if not args.no_plugin:
+                us.install_missing_plugins(claude)
+            st["user_synced"] = True
+            for n in us.notes:
+                say(f"  · {n}")
+        here = set(st["paths"].values())
         for pid, pj in pick_projects(vault_projects(vd), args.only, interactive):
             path = choose_location(pj, st, pid, args.root)
             ps = ProjectSync(path, pid, vd, cfg, st, args)
-            ps.merge_in(files=not args.no_files)
+            ps.merge_in(files=not args.no_files, force_files=pid not in here and not args.keep_local)
             ps.record_state(st)
             save_state(st)
             results.append(ps)
@@ -2099,7 +2439,7 @@ def cmd_status(args) -> int:
         where = "both" if sid in local and sid in remote else ("vault" if sid in remote else "here")
         say(f"    {sid[:8]}  {where:5}  {(m.get('last_ts') or '')[:16]}  {(m.get('title') or '')[:60]}")
     if project.is_dir():
-        snap = FilesSnapshot(project)
+        snap = FilesSnapshot(project, rules_for(vp, pj, cfg))
         vdig = (pj.get("files") or {}).get("digest")
         state = "in sync" if snap.digest == vdig else ("not synced yet" if snap.digest != st["projects"].get(pid, {}).get("files_digest") else "vault has newer files")
         say(f"  files: {snap.describe()}  [{state}]")
@@ -2117,10 +2457,18 @@ def cmd_config(args) -> int:
         cfg["secrets"] = args.value
     elif args.key == "plugin-repo":
         cfg["plugin_repo"] = args.value
+    elif args.key == "files":
+        if args.value not in ("everything", "default"):
+            raise TransferError("files must be everything (1:1, caches and all) or default")
+        cfg["files"] = args.value
+        say("(default for projects synced for the first time; for an existing project use `sync --files everything`)")
+    elif args.key == "skip-dirs":
+        cfg["skip_dirs"] = [] if args.value in ("none", "") else [d.strip() for d in (args.value or "").split(",") if d.strip()]
     elif args.key:
-        raise TransferError("keys: auto-sync on|off, secrets ask|redact|allow, plugin-repo OWNER/REPO")
+        raise TransferError("keys: auto-sync on|off, secrets allow|ask|redact, files everything|default, "
+                            "skip-dirs a,b,c|none, plugin-repo OWNER/REPO")
     save_config(cfg)
-    for k in ("vault_url", "plugin_repo", "auto_sync", "secrets", "machine_id"):
+    for k in ("vault_url", "plugin_repo", "auto_sync", "secrets", "files", "skip_dirs", "machine_id"):
         say(f"{k}: {cfg.get(k)}")
     return 0
 
@@ -2190,6 +2538,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--project")
     p.add_argument("--handoff", help="handoff note file, or - for stdin")
     p.add_argument("--no-files", action="store_true", help="sync Claude state only, not project files")
+    p.add_argument("--files", choices=["everything", "default"],
+                   help="everything: sync this project's files 1:1 from now on (caches, node_modules, all); default: skip rebuildable folders")
+    p.add_argument("--no-global", action="store_true", help="don't sync the global Claude setup (CLAUDE.md, settings, agents…)")
     p.add_argument("--redact-secrets", action="store_true")
     p.add_argument("--allow-secrets", action="store_true")
     p.add_argument("--allow-public", action="store_true", help=argparse.SUPPRESS)
@@ -2199,6 +2550,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("pull", help="bring this project's chats and files from the vault, without pushing")
     p.add_argument("--project")
     p.add_argument("--no-files", action="store_true")
+    p.add_argument("--no-global", action="store_true")
     p.add_argument("--quiet", action="store_true")
     p.set_defaults(fn=cmd_pull)
 
@@ -2208,6 +2560,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--root", help="put projects under this folder instead of their original locations")
     p.add_argument("--only", help="only these projects: names or parts of names, comma-separated")
     p.add_argument("--no-files", action="store_true")
+    p.add_argument("--no-global", action="store_true", help="don't sync the global Claude setup")
+    p.add_argument("--keep-local", action="store_true", help="never replace files already in a project folder here")
     p.add_argument("--no-plugin", action="store_true")
     p.add_argument("--no-claude", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--no-resume", action="store_true")
@@ -2249,6 +2603,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         rc = args.fn(args)
+        if _HASHES is not None:
+            _HASHES.save()
         return rc if isinstance(rc, int) else 0
     except TransferError as e:
         print(f"\nerror: {e}", file=sys.stderr, flush=True)

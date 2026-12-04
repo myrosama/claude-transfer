@@ -1,12 +1,16 @@
 ---
 description: Sync this project's Claude chats, memory and files with your private vault, to back up here and continue on any computer
-argument-hint: "[status | pull | config auto-sync on]"
+argument-hint: "[everything | status | pull | config auto-sync on]"
 allowed-tools: Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/transfer.py:*)
 ---
 
 Arguments: "$ARGUMENTS"
 
-## With arguments
+## With the argument `everything`
+
+Do the sync below, adding `--files everything` right after `sync`. From then on, this project's files sync 1:1 on every computer: caches, `node_modules`, build folders, everything. `/transfer default-files` switches back: add `--files default` instead.
+
+## With other arguments
 
 Run this from the project root, exactly as written:
 
@@ -22,7 +26,7 @@ Then summarize the output in a few lines.
    (handoff note)
    HANDOFF
 
-   Keep the handoff note under 40 lines, with no secrets or credentials, using these sections:
+   Keep the handoff note under 40 lines, using these sections:
    - **Goal**
    - **State**: what is done and what is in progress, with files and branches
    - **Next steps**
@@ -50,9 +54,9 @@ Then summarize the output in a few lines.
   2. Show the user that code and https://github.com/login/device, and ask them to approve it in their browser.
   3. When the command finishes, run the sync again.
 
-- **4, possible secrets**: show the findings and ask the user to choose once between:
-  - masking them in chats (recommended): `transfer.py config secrets redact`
-  - syncing them as they are, since the vault is private: `transfer.py config secrets allow`
+- **4, possible secrets** (only when the user set `config secrets ask`): show the findings and ask whether to:
+  - sync them as they are: `transfer.py config secrets allow` (the default)
+  - mask them in chats: `transfer.py config secrets redact`
 
   Then run the sync again. Never choose for the user.
 
