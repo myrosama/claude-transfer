@@ -1,0 +1,11 @@
+{
+  "description": "claude-transfer: notice chats from other computers at start; optional auto-sync at start/end (transfer.py config auto-sync on)",
+  "hooks": {
+    "SessionStart": [
+      { "hooks": [ { "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/transfer.py\" hook-session-start", "timeout": 15 } ] }
+    ],
+    "SessionEnd": [
+      { "hooks": [ { "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/transfer.py\" hook-session-end", "timeout": 10 } ] }
+    ]
+  }
+}

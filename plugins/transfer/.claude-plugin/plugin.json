@@ -1,0 +1,17 @@
+{
+  "name": "transfer",
+  "version": "2.0.0",
+  "description": "One command (/transfer) keeps a project's Claude chats, memory and files in a private vault repo, separate from the project's own repo, so you can continue on any computer exactly where you left off.",
+  "keywords": [
+    "sessions",
+    "memory",
+    "backup",
+    "sync",
+    "migration",
+    "handoff"
+  ],
+  "author": {
+    "name": "myrosama"
+  },
+  "homepage": "https://github.com/myrosama/claude-transfer"
+}
