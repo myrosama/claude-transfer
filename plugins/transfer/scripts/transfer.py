@@ -1024,32 +1024,75 @@ def vault_commit_push(vd: Path, branch: str, message: str, url: str, allow_publi
 
 VAULT_README = """# Claude vault
 
-Private storage for [claude-transfer](https://github.com/{plugin_repo}): Claude Code chats,
-memory and working files, so any computer can continue exactly where another left off.
-**Keep this repository private.**
+Private storage for [claude-transfer](https://github.com/{plugin_repo}): Claude Code chats, memory
+and working files, so any computer can continue exactly where another left off.
+**Keep this repository private.** This page is rewritten on every `/transfer`.
 
-## Set up a computer
+**{count}**, last updated {updated}.
+
+## Set up a new computer with everything
 
 ```
 {one_liner}
 ```
 
-Without the installer: `git clone {vault_url} ~/.claude-transfer/vault && python3 ~/.claude-transfer/vault/tool/transfer.py setup {vault_spec}`
+It asks which projects you want when there is more than one. In any project afterwards, `/transfer` keeps
+computers in sync.
 
-Then in any project: `/transfer` (or `python3 ~/.claude-transfer/transfer.py sync`).
-
-## Projects
-
-| Project | Last synced | From | Latest chat |
-|---|---|---|---|
-{rows}
+{sections}
+---
+Without the installer: `git clone {vault_url} ~/.claude-transfer/vault && python3 ~/.claude-transfer/vault/tool/transfer.py setup {vault_spec}`.
+List what's here from a terminal: `python3 ~/.claude-transfer/transfer.py list`.
 """
 
 
-def one_liner(cfg: dict) -> str:
+def describe_files(meta: Optional[dict]) -> str:
+    if not meta:
+        return "not synced"
+    if meta.get("kind") == "tree":
+        n = len(meta.get('files') or [])
+        return f"plain folder, {n} file{'s' if n != 1 else ''} (stored in the vault)"
+    remote = meta.get("remote")
+    where = (github_slug(remote) or remote) if remote else "local git repo (history stored in the vault)"
+    bits = [f"{where} @ {meta.get('branch')} {(meta.get('head') or 'empty')[:7]}"]
+    if meta.get("changed_files"):
+        bits.append(f"{meta['changed_files']} uncommitted change(s)")
+    if meta.get("untracked"):
+        bits.append(f"{len(meta['untracked'])} new file(s)")
+    if meta.get("unpushed"):
+        bits.append(f"{meta['unpushed']} unpushed commit(s)")
+    return ", ".join(bits)
+
+
+def one_liner(cfg: dict, only: Optional[str] = None) -> str:
     vault = github_slug(cfg.get("vault_url", "")) or cfg.get("vault_url", "<vault>")
     repo = cfg.get("plugin_repo") or "<owner>/claude-transfer"
-    return f"curl -fsSL https://raw.githubusercontent.com/{repo}/main/install.sh | sh -s -- {vault}"
+    return (f"curl -fsSL https://raw.githubusercontent.com/{repo}/main/install.sh | sh -s -- {vault}"
+            + (f" --only {only}" if only else ""))
+
+
+def project_section(cfg: dict, pid: str, pj: dict, vd: Path) -> str:
+    sessions = pj.get("sessions") or {}
+    ordered = sorted(sessions.values(), key=lambda m: m.get("last_ts") or "", reverse=True)
+    when = (pj.get("updated_at") or "")[:16].replace("T", " ")
+    lines = [f"### {pj.get('name') or pid}", "",
+             "| | |", "|---|---|",
+             f"| Last synced | {when} UTC from **{pj.get('updated_by', '?')}** |",
+             f"| Chats | {len(sessions)} |",
+             f"| Files | {describe_files(pj.get('files')).replace('|', '/')} |",
+             f"| Lives at | `~/{pj['home_relative']}` |" if pj.get("home_relative") else f"| Vault id | `{pid}` |"]
+    if ordered:
+        lines.append("")
+        lines.append("Recent chats:")
+        for m in ordered[:5]:
+            title = (m.get("title") or m.get("last_prompt") or "untitled").replace("\n", " ")[:80]
+            lines.append(f"- {(m.get('last_ts') or '')[:10]}: {title}" + (f" _(from {m['from_host']})_" if m.get("from_host") else ""))
+    if (vd / "projects" / pid / "HANDOFF.md").is_file():
+        lines.append(f"- Handoff note: [HANDOFF.md](projects/{pid}/HANDOFF.md)")
+    lines += ["", "Restore only this project on a new computer:", "```", one_liner(cfg, pid), "```",
+              "On a computer that's already set up:", "```",
+              f"python3 ~/.claude-transfer/transfer.py setup --only {pid}", "```", ""]
+    return "\n".join(lines)
 
 
 def write_vault_meta(vd: Path, cfg: dict) -> None:
@@ -1057,24 +1100,21 @@ def write_vault_meta(vd: Path, cfg: dict) -> None:
     me = Path(__file__).resolve()
     if not (vd / "tool" / "transfer.py").is_file() or (vd / "tool" / "transfer.py").read_bytes() != me.read_bytes():
         shutil.copy2(me, vd / "tool" / "transfer.py")
-    inst = me.parent / "install.sh"
-    if inst.is_file():
-        shutil.copy2(inst, vd / "tool" / "install.sh")
     meta = load_json(vd / "vault.json", {})
     meta.update({"format": FORMAT, "tool_version": TOOL_VERSION})
     if cfg.get("plugin_repo"):
         meta["plugin_repo"] = cfg["plugin_repo"]
     save_json(vd / "vault.json", meta)
-    rows = []
-    for pj in sorted((vd / "projects").glob("*/project.json")):
-        d = load_json(pj, {})
-        latest = (d.get("sessions") or {}).get(d.get("latest_session") or "", {})
-        rows.append(f"| {d.get('name', pj.parent.name)} | {(d.get('updated_at') or '')[:16].replace('T', ' ')} "
-                    f"| {d.get('updated_by', '')} | {(latest.get('title') or '').replace('|', '/')[:60]} |")
-    text = VAULT_README.format(plugin_repo=cfg.get("plugin_repo") or meta.get("plugin_repo") or "",
-                               one_liner=one_liner(cfg), vault_url=cfg.get("vault_url", ""),
-                               vault_spec=github_slug(cfg.get("vault_url", "")) or cfg.get("vault_url", ""),
-                               rows="\n".join(rows) or "| | | | |")
+    cfg = dict(cfg, plugin_repo=cfg.get("plugin_repo") or meta.get("plugin_repo"))
+    projects = vault_projects(vd)
+    updated = max(((pj.get("updated_at") or "") for _, pj in projects), default="")[:16].replace("T", " ")
+    text = VAULT_README.format(
+        plugin_repo=cfg.get("plugin_repo") or "", one_liner=one_liner(cfg), vault_url=cfg.get("vault_url", ""),
+        vault_spec=github_slug(cfg.get("vault_url", "")) or cfg.get("vault_url", ""),
+        count=f"{len(projects)} project{'s' if len(projects) != 1 else ''}"
+              + (": " + ", ".join(pj.get("name") or pid for pid, pj in projects) if projects else ""),
+        updated=f"{updated} UTC" if updated else "never",
+        sections="## Projects\n\n" + "\n".join(project_section(cfg, pid, pj, vd) for pid, pj in projects) if projects else "")
     if not (vd / "README.md").is_file() or read_text(vd / "README.md") != text:
         atomic_write_text(vd / "README.md", text, 0o644)
 
@@ -1108,7 +1148,7 @@ def find_pid(vd: Path, st: dict, project: Path, ident: dict) -> str:
         if not ident["remote"] and not other.get("remote") and d.get("name") == ident["name"]:
             return pj.parent.name
     key = ident["remote"] or f"local:{ident['name']}"
-    base = ident["remote"].rsplit("/", 1)[-1] if ident["remote"] else ident["name"]
+    base = re.sub(r"\.git$", "", ident["remote"].rsplit("/", 1)[-1]) if ident["remote"] else ident["name"]
     return f"{slug(base)}-{hashlib.sha256(key.encode()).hexdigest()[:6]}"
 
 
@@ -1915,6 +1955,51 @@ def choose_location(pj: dict, st: dict, pid: str, root: Optional[str]) -> Path:
     return cand.resolve() if cand.exists() else cand
 
 
+def vault_projects(vd: Path) -> List[Tuple[str, dict]]:
+    out = [(f.parent.name, load_json(f, {})) for f in (vd / "projects").glob("*/project.json")]
+    return sorted(out, key=lambda x: x[1].get("updated_at") or "", reverse=True)
+
+
+def pick_projects(projects: List[Tuple[str, dict]], only: Optional[str], interactive: bool) -> List[Tuple[str, dict]]:
+    """--only takes names, parts of names or vault ids, comma-separated, any case."""
+    if only:
+        wanted = [w.strip().lower() for w in only.split(",") if w.strip()]
+        chosen = [(pid, pj) for pid, pj in projects
+                  if any(w == pid or w in (pj.get("name") or "").lower() for w in wanted)]
+        if not chosen:
+            names = "\n  ".join(pj.get("name") or pid for pid, pj in projects) or "(none)"
+            raise TransferError(f"No project in the vault matches '{only}'. The vault has:\n  {names}")
+        return chosen
+    if interactive and len(projects) > 1:
+        say("Your vault has these projects:")
+        for i, (pid, pj) in enumerate(projects, 1):
+            say(f"  {i}. {pj.get('name') or pid}   (last synced {(pj.get('updated_at') or '')[:10]} from {pj.get('updated_by', '?')})")
+        ans = input("Set up which? [Enter = all, or numbers like 1,3] ").strip()
+        if ans:
+            idx = {int(x) for x in re.findall(r"\d+", ans)}
+            return [p for i, p in enumerate(projects, 1) if i in idx]
+    return projects
+
+
+def cmd_list(_args) -> int:
+    cfg = get_config()
+    with Lock():
+        vd = open_vault(cfg)
+    st = load_state()
+    here = {pid: path for path, pid in st["paths"].items()}
+    projects = vault_projects(vd)
+    say(f"Vault {github_slug(cfg['vault_url']) or cfg['vault_url']}: {len(projects)} project(s)")
+    for pid, pj in projects:
+        latest = (pj.get("sessions") or {}).get(pj.get("latest_session") or "", {})
+        say(f"\n  {pj.get('name') or pid}   [{pid}]")
+        say(f"    {len(pj.get('sessions') or {})} chat(s), last synced {(pj.get('updated_at') or '')[:16].replace('T', ' ')} from {pj.get('updated_by', '?')}")
+        if latest.get("title"):
+            say(f'    latest chat: "{latest["title"]}"')
+        say(f"    on this computer: {here.get(pid, 'not set up')}")
+    say("\nSet up one:  transfer.py setup --only <part of its name>")
+    return 0
+
+
 def cmd_setup(args) -> int:
     """New computer: sign in, clone the vault, put every project and chat in place."""
     cfg = get_config()
@@ -1945,11 +2030,7 @@ def cmd_setup(args) -> int:
             if p.returncode != 0 and "already" not in (p.stdout + p.stderr).lower():
                 say(f"  (plugin install: {(p.stderr or p.stdout).strip()[:200]})")
         st = load_state()
-        for pjf in sorted((vd / "projects").glob("*/project.json")):
-            pj = load_json(pjf, {})
-            pid = pjf.parent.name
-            if args.only and args.only.lower() not in (pj.get("name", "").lower(), pid):
-                continue
+        for pid, pj in pick_projects(vault_projects(vd), args.only, interactive):
             path = choose_location(pj, st, pid, args.root)
             ps = ProjectSync(path, pid, vd, cfg, st, args)
             ps.merge_in(files=not args.no_files)
@@ -2125,7 +2206,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("vault", nargs="?", help="owner/repo or git URL of the private vault")
     p.add_argument("--plugin-repo", help="owner/repo of the claude-transfer plugin")
     p.add_argument("--root", help="put projects under this folder instead of their original locations")
-    p.add_argument("--only", help="only this project (name or id)")
+    p.add_argument("--only", help="only these projects: names or parts of names, comma-separated")
     p.add_argument("--no-files", action="store_true")
     p.add_argument("--no-plugin", action="store_true")
     p.add_argument("--no-claude", action="store_true", help=argparse.SUPPRESS)
@@ -2141,6 +2222,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("login", help="sign in to GitHub (installs the GitHub CLI if needed)")
     p.set_defaults(fn=cmd_login)
+
+    p = sub.add_parser("list", help="list the projects in the vault")
+    p.set_defaults(fn=cmd_list)
 
     p = sub.add_parser("status", help="what is here, what is in the vault")
     p.add_argument("--project")

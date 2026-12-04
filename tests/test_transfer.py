@@ -224,8 +224,7 @@ class TransferTests(unittest.TestCase):
         self.A.add(plain, "n1", entry("user", "q1", None, str(plain), "hi", sid="n1"))
         self.A.run("init", str(self.vault))
         self.A.run("sync", cwd=plain)
-        self.B.run("setup", str(self.vault), "--no-plugin", "--no-resume", "--yes", "--no-files", "--only", "My App")
-        self.B.run("setup", str(self.vault), "--no-plugin", "--no-resume", "--yes", "--only", "Notes")
+        self.B.run("setup", str(self.vault), "--no-plugin", "--no-resume", "--yes", "--only", "notes")
         pB = self.B.home / "Notes"
         self.assertEqual((pB / "a.md").read_text(), "one\n")
         (pB / "a.md").write_text("two\n")
@@ -238,6 +237,35 @@ class TransferTests(unittest.TestCase):
         out = self.A.run("sync", cwd=plain).stdout
         self.assertIn("conflicts", out)
         self.assertEqual((plain / "a.md").read_text(), "alice\n")      # nothing overwritten
+
+    def test_setup_only_the_projects_you_name(self):
+        self.A.run("init", str(self.vault))
+        self.A.run("sync", cwd=self.pA)
+        for name in ("Notes", "Photos App"):
+            d = self.A.home / name
+            d.mkdir()
+            (d / "x.txt").write_text(name)
+            self.A.add(d, f"c{name[:3]}", entry("user", f"z{name[:3]}", None, str(d), "hi", sid=f"c{name[:3]}"))
+            self.A.run("sync", cwd=d)
+        listing = self.A.run("list").stdout
+        self.assertIn("3 project(s)", listing)
+        self.assertIn("Photos App", listing)
+        args = ("--no-plugin", "--no-resume", "--yes")
+        self.B.run("setup", str(self.vault), "--only", "photos", *args)       # part of a name, any case
+        self.assertTrue((self.B.home / "Photos App" / "x.txt").is_file())
+        self.assertFalse((self.B.home / "Notes").exists())
+        self.assertFalse((self.B.home / "Desktop" / "My App").exists())
+        self.B.run("setup", "--only", "notes, my app", *args)                  # several, comma-separated
+        self.assertTrue((self.B.home / "Notes" / "x.txt").is_file())
+        self.assertTrue((self.B.home / "Desktop" / "My App" / "main.py").is_file())
+        readme = sh("git", "show", "main:README.md", cwd=self.vault)                # vault README is an index
+        self.assertIn("**3 projects: ", readme)
+        self.assertEqual(readme.count("Restore only this project on a new computer"), 3)
+        self.assertRegex(readme, r"install\.sh \| sh -s -- \S+ --only photos-app-[0-9a-f]{6}")
+        self.assertIn("setup --only notes-", readme)
+        bad = self.B.run("setup", "--only", "nope", *args, check=False)
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("Photos App", bad.stdout)                                # tells you what exists
 
     def test_secrets_block_until_a_policy_is_chosen(self):
         self.A.add(self.pA, "s1", entry("user", "k1", "a3", str(self.pA), f"key {FAKE_KEY}"))
