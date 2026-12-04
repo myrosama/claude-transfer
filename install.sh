@@ -21,7 +21,10 @@ for tool in git python3 curl; do
 done
 
 mkdir -p "$DIR"
-curl -fsSL "https://raw.githubusercontent.com/$PLUGIN_REPO/main/plugins/transfer/scripts/transfer.py" -o "$DIR/transfer.py.new"
+# Download the tool at the latest commit (a fixed address, so GitHub's CDN never serves a stale copy).
+REF=$(curl -fsSL "https://api.github.com/repos/$PLUGIN_REPO/commits/main" 2>/dev/null | sed -n 's/^  "sha": "\([0-9a-f]*\)".*/\1/p' | head -n 1)
+[ -n "$REF" ] || REF=main
+curl -fsSL "https://raw.githubusercontent.com/$PLUGIN_REPO/$REF/plugins/transfer/scripts/transfer.py" -o "$DIR/transfer.py.new"
 mv "$DIR/transfer.py.new" "$DIR/transfer.py"
 
 if [ -t 1 ] && [ -r /dev/tty ]; then
