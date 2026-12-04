@@ -320,6 +320,17 @@ class TransferTests(unittest.TestCase):
         self.assertEqual(tree(pB, skip=()), tree(self.pA, skip=()))   # node_modules too
         self.assertIn("1:1", self.B.run("sync", cwd=pB).stdout)       # rule sticks to the project
 
+    def test_open_chat_is_detected(self):
+        sessions = self.A.home / ".claude" / "sessions"
+        sessions.mkdir()
+        (sessions / "1.json").write_text(json.dumps({"pid": os.getpid(), "sessionId": "s1"}))
+        (sessions / "2.json").write_text(json.dumps({"pid": 999999, "sessionId": "gone"}))
+        code = "import transfer as T; print(T.chat_is_open('s1'), T.chat_is_open('gone'), T.chat_is_open('x'))"
+        env = dict(os.environ, HOME=str(self.A.home), PYTHONPATH=str(SCRIPT.parent))
+        env.pop("CLAUDE_CONFIG_DIR", None)
+        out = subprocess.run([sys.executable, "-c", code], env=env, stdout=subprocess.PIPE, text=True).stdout
+        self.assertEqual(out.split(), ["True", "False", "False"])
+
     def test_snapshot_without_recorded_rules_uses_the_defaults(self):
         vp = self.tmp / "vp"
         (vp / "files").mkdir(parents=True)

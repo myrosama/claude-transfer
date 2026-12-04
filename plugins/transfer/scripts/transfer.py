@@ -40,7 +40,7 @@ import zipfile
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
 
-TOOL_VERSION = "2.1.1"
+TOOL_VERSION = "2.1.2"
 FORMAT = 2
 PART_LIMIT = int(os.environ.get("CLAUDE_TRANSFER_PART_LIMIT") or 45 * 1024 * 1024)  # under GitHub's 50 MB warning
 MAX_FILE = 45 * 1024 * 1024
@@ -291,6 +291,40 @@ def is_tty() -> bool:
         return False
 
 
+def use_real_terminal() -> None:
+    """`curl … | sh` gives us the keyboard as /dev/tty. Claude Code (Bun) can't watch /dev/tty
+    with macOS kqueue and crashes with "EINVAL: invalid argument, kqueue", so switch stdin to
+    the terminal's own device (e.g. /dev/ttys002) before anything interactive runs."""
+    try:
+        if os.isatty(0) and os.isatty(1) and os.ttyname(0) != os.ttyname(1):
+            fd = os.open(os.ttyname(1), os.O_RDWR)
+            os.dup2(fd, 0)
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def ask(question: str, default_yes: bool = True) -> bool:
+    try:
+        ans = input(question).strip().lower()
+    except EOFError:
+        return False
+    return ans in (("", "y", "yes") if default_yes else ("y", "yes"))
+
+
+def chat_is_open(sid: str) -> bool:
+    """True if a running Claude Code process has this chat open (two writers would garble it)."""
+    for f in (config_dir() / "sessions").glob("*.json"):
+        d = load_json(f, {})
+        if d.get("sessionId") == sid and isinstance(d.get("pid"), int):
+            try:
+                os.kill(d["pid"], 0)
+                return True
+            except (ProcessLookupError, PermissionError):
+                continue
+    return False
+
+
 def tool_env() -> Dict[str, str]:
     env = dict(os.environ)
     env["PATH"] = str(tool_home() / "bin") + os.pathsep + env.get("PATH", "")
@@ -304,7 +338,7 @@ def run(cmd: List[str], cwd: Optional[Path] = None, check: bool = True, binary: 
     if inherit:
         p = subprocess.run(cmd, cwd=str(cwd) if cwd else None, env=tool_env())
     else:
-        p = subprocess.run(cmd, cwd=str(cwd) if cwd else None, env=tool_env(),
+        p = subprocess.run(cmd, cwd=str(cwd) if cwd else None, env=tool_env(), stdin=subprocess.DEVNULL,
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=not binary)
     if check and p.returncode != 0:
         err = p.stderr if not binary else (p.stderr or b"").decode("utf-8", "replace")
@@ -2247,7 +2281,7 @@ def ensure_claude_cli(interactive: bool) -> Optional[str]:
     if claude:
         return claude
     say("Claude Code is not installed on this computer.")
-    if interactive and input("Install it now (official installer from claude.ai)? [Y/n] ").strip().lower() in ("", "y", "yes"):
+    if interactive and ask("Install it now (official installer from claude.ai)? [Y/n] "):
         subprocess.run("curl -fsSL https://claude.ai/install.sh | bash", shell=True)
         return shutil.which("claude") or (str(Path.home() / ".local/bin/claude") if (Path.home() / ".local/bin/claude").exists() else None)
     say("  Install it with:  curl -fsSL https://claude.ai/install.sh | bash")
@@ -2305,7 +2339,10 @@ def pick_projects(projects: List[Tuple[str, dict]], only: Optional[str], interac
         say("Your vault has these projects:")
         for i, (pid, pj) in enumerate(projects, 1):
             say(f"  {i}. {pj.get('name') or pid}   (last synced {(pj.get('updated_at') or '')[:10]} from {pj.get('updated_by', '?')})")
-        ans = input("Set up which? [Enter = all, or numbers like 1,3] ").strip()
+        try:
+            ans = input("Set up which? [Enter = all, or numbers like 1,3] ").strip()
+        except EOFError:
+            ans = ""
         if ans:
             idx = {int(x) for x in re.findall(r"\d+", ans)}
             return [p for i, p in enumerate(projects, 1) if i in idx]
@@ -2333,6 +2370,7 @@ def cmd_list(_args) -> int:
 
 def cmd_setup(args) -> int:
     """New computer: sign in, clone the vault, put every project and chat in place."""
+    use_real_terminal()
     cfg = get_config()
     interactive = is_tty() and not args.yes
     if args.plugin_repo:
@@ -2395,14 +2433,18 @@ def cmd_setup(args) -> int:
     if best:
         cmd = f'cd "{best[0]}" && claude --resume {best[1]}'
         say(f"\nContinue where you left off:\n  {cmd}")
-        if interactive and claude and not args.no_resume and best[0].is_dir():
-            if input(f'\nOpen "{best[3]}" now? [Y/n] ').strip().lower() in ("", "y", "yes"):
+        if chat_is_open(best[1]):
+            say(f'("{best[3]}" is open in another Claude window right now; continue it there, '
+                "or close it first: two windows writing one chat would garble it.)")
+        elif interactive and claude and not args.no_resume and best[0].is_dir():
+            if ask(f'\nOpen "{best[3]}" now? [Y/n] '):
                 os.chdir(best[0])
                 os.execv(claude, [claude, "--resume", best[1]])
     return 0
 
 
 def cmd_login(_args) -> int:
+    use_real_terminal()
     gh = install_gh()
     if gh_logged_in(gh):
         say("Already signed in to GitHub.")
