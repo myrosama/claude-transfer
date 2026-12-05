@@ -3,43 +3,70 @@
 **One command, `/transfer`, and your Claude Code project continues on any computer as if it never moved:**
 same chats, same memory, same files (down to `.env`), same place, same Claude setup.
 
-## Use it
+## Quick start: move an ongoing chat to another computer
 
-**On the computer you're working on**, inside Claude Code:
+You need a GitHub account and Claude Code on the first computer.
 
-```
-/transfer
-```
+### On computer A, where your chat is running
 
-The first time, it creates your private vault repo on GitHub, signing you in if needed. After that, every `/transfer`:
-- backs up this project's chats, memory and files
-- brings in whatever your other computers synced
+Type these into the chat you want to move. It keeps running.
 
-**On any other computer**, one line in a terminal:
+1. Install the plugin (one time per computer):
+   ```
+   /plugin marketplace add myrosama/claude-transfer
+   /plugin install transfer@claude-transfer
+   /reload-plugins
+   ```
+2. Back up the project:
+   ```
+   /transfer
+   ```
+   The first time, Claude offers to create your private vault, a GitHub repo called `claude-vault`.
+   It also shows a code to approve GitHub sign-in in your browser.
+3. When it finishes, it prints **your own** setup command, with your GitHub name in it:
+   ```
+   curl -fsSL https://raw.githubusercontent.com/myrosama/claude-transfer/main/install.sh | sh -s -- YOUR-GITHUB-NAME/claude-vault
+   ```
+4. Stop working in that chat on computer A. Otherwise you'll end up with two versions of it.
+   Both are kept, but it's messier.
 
-```
-curl -fsSL https://raw.githubusercontent.com/myrosama/claude-transfer/main/install.sh | sh -s -- myrosama/claude-vault
-```
+### On computer B
 
-That line:
-1. signs you in to GitHub
-2. installs Claude Code, the `/transfer` plugin and your other plugins if missing
-3. restores your global Claude setup
-4. asks which projects you want
-5. puts each one back where it was, **identical file for file**
-6. restores every chat
-7. offers to reopen the latest one
+5. Open the **Terminal** app (not Claude) and paste the command from step 3.
+   It:
+   - signs you in to GitHub
+   - installs Claude Code and the plugin if they're missing
+   - puts the project in the same place (e.g. `~/Desktop/my-app`), identical file for file
+   - restores your chats
+6. It asks **"Open '<your chat>' now?"**. Press Enter, and you're back in the same conversation, where you left off.
 
-To set up just one project, add `--only <part of its name>`. Your vault's README on GitHub lists every project with its own ready-made command.
+### How it knows which project
 
-**Then keep going.** Run `/transfer` before you switch computers. It merges both ways, so every computer ends up identical.
+- **`/transfer` backs up the folder Claude Code was started in**, with every chat started in that folder.
+  Other projects aren't touched. Run `/transfer` in each project you want in your vault.
+- **The setup command restores what's in your vault.**
+  - With one project, it restores that one.
+  - With several, it lists them and asks which ones you want.
+  - Add `--only <part of a name>` to pick one directly. Your vault's README on GitHub lists each project with its own ready-made command.
+  - It reopens the most recent chat.
+
+### Keep both computers the same
+
+Run `/transfer` before you leave a computer and when you arrive at the other one. It merges both ways: chats, memory, files and settings.
 
 | | |
 |---|---|
-| `/transfer` | sync this project, both ways |
-| `/transfer everything` | sync this project 1:1 from now on, including caches, `node_modules` and build folders, on every computer |
+| `/transfer` | back up this project and bring in the other computer's changes |
 | `/transfer status` | what's here versus what's in the vault |
-| `/transfer config auto-sync on` | pull when a session starts, sync when it ends |
+| `/transfer everything` | sync this project 1:1 from now on, including caches, `node_modules` and build folders |
+| `/transfer config auto-sync on` | pull when a session starts, back up when it ends |
+
+A backup made in the middle of a chat stops at the step before `/transfer`, because Claude Code saves the current step only once it finishes. Run `/transfer` once more at the end to capture everything.
+
+> **Shared or lab computer?** Your vault syncs API keys and your global Claude settings by default. On a computer others use:
+> - run `python3 ~/.claude-transfer/transfer.py config secrets redact`
+> - sync with `--no-global`
+> - when you leave, run `~/.claude-transfer/bin/gh auth logout` and delete `~/.claude-transfer`
 
 ## Two repos, never mixed
 
@@ -122,7 +149,11 @@ Setup options:
 ```
 /plugin marketplace add myrosama/claude-transfer
 /plugin install transfer@claude-transfer
+/reload-plugins
 ```
+
+Without the plugin, from a terminal in the project folder: `python3 ~/.claude-transfer/transfer.py sync` does the same as `/transfer`
+(on a computer that ran the setup command).
 
 ## Limits
 
