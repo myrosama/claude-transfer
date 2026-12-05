@@ -77,6 +77,7 @@ def tree(root: Path, skip=("node_modules",)):
     out = {}
     for dirpath, dirs, files in os.walk(root):
         dirs[:] = [d for d in dirs if d != ".git" and d not in skip and not os.path.islink(os.path.join(dirpath, d))]
+        files = [f for f in files if f != ".git"]  # a worktree's .git pointer is never carried
         rel_dir = Path(dirpath).relative_to(root)
         if not files and not dirs and rel_dir != Path("."):
             out[rel_dir.as_posix() + "/"] = "dir"
@@ -312,6 +313,29 @@ class TransferTests(unittest.TestCase):
         self.A.run("sync", cwd=self.pA)
         chat = next(f for f in sh("git", "ls-tree", "-r", "--name-only", "main", cwd=self.vault).split() if f.endswith("/s1.jsonl"))
         self.assertNotIn(FAKE_KEY, sh("git", "show", f"main:{chat}", cwd=self.vault))
+
+    def test_files_git_would_skip_still_reach_the_vault_byte_for_byte(self):
+        # what broke a real restore: a global ignore rule (Claude Code adds settings.local.json),
+        # a Claude Code worktree (its .git is a file), a folder whose own .gitignore says "*"
+        ignore = self.A.home / ".gitignore_global"
+        ignore.write_text("**/.claude/settings.local.json\n")
+        (self.A.home / ".gitconfig").write_text(f"[core]\n\texcludesFile = {ignore}\n")
+        (self.pA / ".claude").mkdir()
+        (self.pA / ".claude" / "settings.local.json").write_text('{"permissions": {"allow": ["Bash(npm test)"]}}\n')
+        sh("git", "worktree", "add", "-q", "-b", "wt", str(self.pA / ".claude" / "worktrees" / "w1"), cwd=self.pA)
+        sdd = self.pA / ".superpowers" / "sdd"
+        sdd.mkdir(parents=True)
+        (sdd / ".gitignore").write_text("*\n")
+        (sdd / "progress.md").write_text("task 3 done\n")
+        crlf = self.pA / "notes"
+        crlf.mkdir()
+        (crlf / ".gitattributes").write_text("* text=auto eol=lf\n")
+        (crlf / "win.txt").write_bytes(b"line one\r\nline two\r\n")
+        pB, out = self.first_sync_and_setup_B()
+        self.assertNotIn("missing from the vault", out)
+        self.assertEqual(tree(pB), tree(self.pA))
+        self.assertEqual((pB / "notes" / "win.txt").read_bytes(), b"line one\r\nline two\r\n")
+        self.assertTrue((pB / ".claude" / "worktrees" / "w1" / "main.py").is_file())
 
     def test_everything_mode_is_one_to_one_on_every_computer(self):
         pB, _ = self.first_sync_and_setup_B()

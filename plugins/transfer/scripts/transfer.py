@@ -40,7 +40,7 @@ import zipfile
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
 
-TOOL_VERSION = "2.1.3"
+TOOL_VERSION = "2.1.4"
 FORMAT = 2
 PART_LIMIT = int(os.environ.get("CLAUDE_TRANSFER_PART_LIMIT") or 45 * 1024 * 1024)  # under GitHub's 50 MB warning
 MAX_FILE = 45 * 1024 * 1024
@@ -997,9 +997,29 @@ def auth_help(url: str) -> str:
             "(downloads the GitHub CLI if needed and opens a browser sign-in), then try again.")
 
 
+def vault_git_setup(vd: Path) -> None:
+    """Stored project files must keep their exact bytes: no line-ending or filter conversion,
+    whatever .gitattributes a project carries. info/attributes outranks every in-tree file."""
+    attrs = vd / ".git" / "info" / "attributes"
+    rule = "* -text !eol !filter -ident !working-tree-encoding\n"
+    if not attrs.is_file() or attrs.read_text() != rule:
+        attrs.parent.mkdir(parents=True, exist_ok=True)
+        attrs.write_text(rule)
+
+
+def clone_vault(url: str, vd: Path) -> subprocess.CompletedProcess:
+    """Clone without checking out, so the attribute rules apply to the first checkout too."""
+    vd.parent.mkdir(parents=True, exist_ok=True)
+    p = run(["git", "clone", "-q", "--no-checkout", url, str(vd)], check=False)
+    if p.returncode == 0:
+        vault_git_setup(vd)
+    return p
+
+
 def vault_update(vd: Path, branch: str) -> None:
     """Make the local vault clone match the remote. The clone is a managed cache: every sync
     rebuilds its content from ~/.claude, so resetting it never loses anything."""
+    vault_git_setup(vd)
     p = git(vd, "fetch", "-q", "origin", check=False)
     if p.returncode != 0:
         raise TransferError(auth_help(git_out(vd, "remote", "get-url", "origin") or "vault") + f"\n\n{p.stderr.strip()}", EXIT_AUTH)
@@ -1021,8 +1041,7 @@ def open_vault(cfg: dict) -> Path:
             EXIT_NO_VAULT)
     vd = vault_dir()
     if not (vd / ".git").is_dir():
-        vd.parent.mkdir(parents=True, exist_ok=True)
-        p = run(["git", "clone", "-q", url, str(vd)], check=False)
+        p = clone_vault(url, vd)
         if p.returncode != 0:
             raise TransferError(auth_help(url) + f"\n\n{p.stderr.strip()}", EXIT_AUTH)
     vault_update(vd, cfg.get("branch", "main"))
@@ -1037,7 +1056,7 @@ def commit_identity(vd: Path) -> List[str]:
 
 
 def vault_commit_push(vd: Path, branch: str, message: str, url: str, allow_public: bool = False) -> str:
-    git(vd, "add", "-A")
+    git(vd, "add", "-A", "--force")  # ignore rules of this computer or of stored projects never apply
     if git(vd, "diff", "--cached", "--quiet", check=False).returncode == 0:
         return "unchanged"
     slug = github_slug(url)
@@ -1240,7 +1259,7 @@ def walk_project(root: Path, skip_dirs: Set[str], skip_files: Set[str]) -> Tuple
                 kept.append(d)
         dirs[:] = kept
         for name in sorted(names):
-            if name in skip_files:
+            if name in skip_files or name == ".git":  # a worktree's .git file: git can't store it
                 continue
             full, rel = here / name, (rel_dir / name).as_posix()
             if full.is_symlink():
@@ -1417,12 +1436,22 @@ def _fetch_bundle(repo: Path, bundle: Path) -> None:
         git(repo, "fetch", "-q", str(bundle), ref, check=False)
 
 
+def missing_in_vault(vf: Path, meta: dict) -> List[str]:
+    """Listed files the vault doesn't actually hold (e.g. skipped by git ignore rules before 2.1.4)."""
+    return [e["path"] for e in meta.get("files", [])
+            if not (vf / "files" / (e["path"] + ".ctpart000" if e.get("parts") else e["path"])).is_file()]
+
+
 def apply_files(project: Path, vf: Path, force: bool = False, backup: Optional[Path] = None) -> None:
     """Make `project` identical to the vault's snapshot: same files, names, contents, modes,
     times, symlinks, empty folders. Without `force`, callers make sure nothing is lost; with
     `force`, whatever differed here is kept in `backup` (plus a git stash and branch)."""
     meta = load_json(vf / "files.json", {})
     kind = meta["kind"]
+    missing = missing_in_vault(vf, meta)
+    if missing:  # checked before touching anything, so the folder is never left half-done
+        raise TransferError(f"{len(missing)} of this project's files are missing from the vault (e.g. {missing[0]}). "
+                            "Run /transfer again on the computer that last synced it, then restore again.")
     skip_d, skip_f = set(meta.get("skip_dirs", [])), set(meta.get("skip_files", []))
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
 
@@ -2121,7 +2150,8 @@ class ProjectSync:
         snap = self.snap()
         summary = self.pj.get("files")
         last = self.st.get("files_digest")
-        if summary and snap.digest == summary.get("digest"):
+        vf = self.vp / "files"
+        if summary and snap.digest == summary.get("digest") and not missing_in_vault(vf, load_json(vf / "files.json", {})):
             self.files_status = self.files_status or f"in sync: {snap.describe()}"
             return
         if summary and summary.get("digest") != last and (self.vp / "files" / "files.json").is_file():
@@ -2233,8 +2263,7 @@ def cmd_init(args) -> int:
         old = vd.with_name(f"vault.old-{dt.datetime.now().strftime('%Y%m%d-%H%M%S')}")
         vd.rename(old)
         say(f"(previous vault clone moved to {old})")
-    vd.parent.mkdir(parents=True, exist_ok=True)
-    p = run(["git", "clone", "-q", url, str(vd)], check=False)
+    p = clone_vault(url, vd)
     if p.returncode != 0:
         raise TransferError(auth_help(url) + f"\n\n{p.stderr.strip()}", EXIT_AUTH)
     cfg["vault_url"] = url
@@ -2503,11 +2532,10 @@ def cmd_setup(args) -> int:
             st["user_synced"] = True
             for n in us.notes:
                 say(f"  · {n}")
-        here = set(st["paths"].values())
         for pid, pj in pick_projects(vault_projects(vd), args.only, interactive):
             path = choose_location(pj, st, pid, args.root)
             ps = ProjectSync(path, pid, vd, cfg, st, args)
-            ps.merge_in(files=not args.no_files, force_files=pid not in here and not args.keep_local)
+            ps.merge_in(files=not args.no_files, force_files=not ps.st.get("files_digest") and not args.keep_local)
             ps.record_state(st)
             save_state(st)
             results.append(ps)
