@@ -40,7 +40,7 @@ import zipfile
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
 
-TOOL_VERSION = "2.1.4"
+TOOL_VERSION = "2.1.5"
 FORMAT = 2
 PART_LIMIT = int(os.environ.get("CLAUDE_TRANSFER_PART_LIMIT") or 45 * 1024 * 1024)  # under GitHub's 50 MB warning
 MAX_FILE = 45 * 1024 * 1024
@@ -1056,6 +1056,11 @@ def commit_identity(vd: Path) -> List[str]:
 
 
 def vault_commit_push(vd: Path, branch: str, message: str, url: str, allow_public: bool = False) -> str:
+    # A folder once stored with a .git inside (before 2.1.4) sits in the index as a nested-repo
+    # link, which hides its files from `git add`. The vault never holds real ones: drop them.
+    links = [ln.split("\t", 1)[1] for ln in git(vd, "ls-files", "-s", "-z").stdout.split("\0") if ln.startswith("160000 ")]
+    if links:
+        git(vd, "rm", "-q", "--cached", "--", *links)
     git(vd, "add", "-A", "--force")  # ignore rules of this computer or of stored projects never apply
     if git(vd, "diff", "--cached", "--quiet", check=False).returncode == 0:
         return "unchanged"

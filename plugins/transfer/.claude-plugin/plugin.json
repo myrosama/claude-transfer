@@ -1,6 +1,6 @@
 {
   "name": "transfer",
-  "version": "2.1.4",
+  "version": "2.1.5",
   "description": "One command (/transfer) keeps a project's Claude chats, memory and files in a private vault repo, separate from the project's own repo, so you can continue on any computer exactly where you left off.",
   "keywords": [
     "sessions",

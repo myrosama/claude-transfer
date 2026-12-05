@@ -337,6 +337,24 @@ class TransferTests(unittest.TestCase):
         self.assertEqual((pB / "notes" / "win.txt").read_bytes(), b"line one\r\nline two\r\n")
         self.assertTrue((pB / ".claude" / "worktrees" / "w1" / "main.py").is_file())
 
+    def test_vault_turns_an_old_nested_repo_link_back_into_files(self):
+        vd = self.tmp / "vclone"
+        sh("git", "clone", "-q", str(self.vault), str(vd))
+        sh("git", "update-index", "--add", "--cacheinfo", "160000," + "1" * 40 + ",p/wt", cwd=vd)  # what 2.1.3 left
+        sh("git", "commit", "-qm", "old", cwd=vd)
+        sh("git", "push", "-q", "origin", "HEAD:main", cwd=vd)
+        (vd / "p" / "wt").mkdir(parents=True, exist_ok=True)
+        (vd / "p" / "wt" / "a.txt").write_text("kept\n")
+        env = dict(os.environ, **GIT_ENV)
+        old_env = dict(os.environ)
+        os.environ.update(env)
+        try:
+            self.assertEqual(T.vault_commit_push(vd, "main", "fix", str(self.vault)), "pushed")
+        finally:
+            os.environ.clear()
+            os.environ.update(old_env)
+        self.assertIn("p/wt/a.txt", sh("git", "ls-tree", "-r", "--name-only", "main", cwd=self.vault).split())
+
     def test_everything_mode_is_one_to_one_on_every_computer(self):
         pB, _ = self.first_sync_and_setup_B()
         self.A.run("sync", "--files", "everything", cwd=self.pA)
